@@ -81,7 +81,7 @@ describe('CalendarReader Integration', () => {
 
   test('should parse time from aria-label', () => {
     const ariaLabel = 'Team Meeting, December 18, 2:45 PM';
-    
+
     const timeMatch = ariaLabel.match(/(\d{1,2}):(\d{2})\s*(AM|PM|am|pm)?/);
     expect(timeMatch).toBeTruthy();
     expect(timeMatch[1]).toBe('2');
@@ -200,10 +200,7 @@ describe('CalendarReader Integration', () => {
       },
     ];
 
-    chrome.runtime.sendMessage(
-      { type: 'CALENDAR_EVENTS', events: events },
-      () => {}
-    );
+    chrome.runtime.sendMessage({ type: 'CALENDAR_EVENTS', events: events }, () => {});
 
     expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -277,4 +274,3 @@ describe('CalendarReader Integration', () => {
     });
   });
 });
-

@@ -128,6 +128,47 @@ describe('TimezoneHandler', () => {
       // Offset should be a number (could be -5.5, 5.5, etc.)
       expect(isNaN(offset)).toBe(false);
     });
+
+    /**
+     * Regression: the old implementation did `new Date(formatter.format(now))`,
+     * i.e. `new Date("13")`. V8 rejects "13".."24", so this returned NaN every
+     * day from 1pm local onwards — the suite was green only before lunch.
+     */
+    test.each([0, 9, 12, 13, 14, 23])('is a real number at %i:00 local', hour => {
+      jest.useFakeTimers();
+      try {
+        const at = new Date(2026, 7, 5, hour, 30, 0);
+        jest.setSystemTime(at);
+
+        expect(Number.isFinite(TimezoneHandler.getTimezoneOffset())).toBe(true);
+        expect(Number.isFinite(TimezoneHandler.getTimezoneOffset('UTC'))).toBe(true);
+        expect(TimezoneHandler.getTimezoneOffset('UTC')).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    test('resolves fixed-offset zones exactly', () => {
+      // None of these observe DST, so the values hold year-round.
+      expect(TimezoneHandler.getTimezoneOffset('UTC')).toBe(0);
+      expect(TimezoneHandler.getTimezoneOffset('Asia/Kolkata')).toBe(5.5);
+      expect(TimezoneHandler.getTimezoneOffset('Asia/Kathmandu')).toBe(5.75);
+    });
+
+    test('handles the extremes of the offset range', () => {
+      expect(TimezoneHandler.getTimezoneOffset('Pacific/Kiritimati')).toBe(14);
+      expect(TimezoneHandler.getTimezoneOffset('Etc/GMT+12')).toBe(-12);
+    });
+
+    test('tracks DST rather than assuming a fixed offset', () => {
+      // Los Angeles is -7 on daylight time and -8 on standard time; asserting
+      // one of the two keeps this honest without pinning it to a season.
+      expect([-7, -8]).toContain(TimezoneHandler.getTimezoneOffset('America/Los_Angeles'));
+    });
+
+    test('an unknown zone falls back to 0 instead of throwing', () => {
+      expect(TimezoneHandler.getTimezoneOffset('Not/AZone')).toBe(0);
+    });
   });
 
   describe('isDST', () => {

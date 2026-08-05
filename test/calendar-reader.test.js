@@ -43,7 +43,7 @@ describe('CalendarReader', () => {
   });
 
   test('should extract event ID from data attribute', () => {
-    mockElement.getAttribute.mockImplementation((attr) => {
+    mockElement.getAttribute.mockImplementation(attr => {
       if (attr === 'data-eventid') return 'event123';
       return null;
     });
@@ -76,7 +76,8 @@ describe('CalendarReader', () => {
     ];
 
     testCases.forEach(({ html, expected }) => {
-      const regex = /meet\.google\.com\/[a-z-]+|zoom\.us\/j\/\d+|teams\.microsoft\.com\/l\/meetup-join[^\s"]*/i;
+      const regex =
+        /meet\.google\.com\/[a-z-]+|zoom\.us\/j\/\d+|teams\.microsoft\.com\/l\/meetup-join[^\s"]*/i;
       const match = html.match(regex);
       expect(match).not.toBeNull();
       expect(`https://${match[0]}`).toBe(expected);
@@ -94,9 +95,9 @@ describe('CalendarReader', () => {
     testCases.forEach(({ input, hours, minutes }) => {
       const timeRegex = /(\d{1,2}):(\d{2})\s*(AM|PM)?/i;
       const match = input.match(timeRegex);
-      
+
       expect(match).not.toBeNull();
-      
+
       let parsedHours = parseInt(match[1]);
       const parsedMinutes = parseInt(match[2]);
       const meridiem = match[3]?.toUpperCase();
@@ -158,9 +159,8 @@ describe('CalendarReader', () => {
     }
 
     const deduplicated = Array.from(seen.values());
-    
+
     expect(deduplicated).toHaveLength(2);
     expect(deduplicated.find(e => e.id === '1').source).toBe('api');
   });
 });
-

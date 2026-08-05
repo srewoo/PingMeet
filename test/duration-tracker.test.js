@@ -101,9 +101,7 @@ describe('DurationTracker', () => {
       const startTime = new Date();
       const endTime = new Date(startTime.getTime() + 30 * 60 * 1000);
 
-      global.chrome.storage.local.get = jest.fn(() =>
-        Promise.resolve({ meeting_durations: [] })
-      );
+      global.chrome.storage.local.get = jest.fn(() => Promise.resolve({ meeting_durations: [] }));
 
       await DurationTracker.recordMeeting(event, startTime, endTime);
 
@@ -130,9 +128,7 @@ describe('DurationTracker', () => {
       const startTime = new Date();
       const endTime = new Date(startTime.getTime() + 45 * 60 * 1000);
 
-      global.chrome.storage.local.get = jest.fn(() =>
-        Promise.resolve({ meeting_durations: [] })
-      );
+      global.chrome.storage.local.get = jest.fn(() => Promise.resolve({ meeting_durations: [] }));
 
       await DurationTracker.recordMeeting(event, startTime, endTime);
 
@@ -180,9 +176,7 @@ describe('DurationTracker', () => {
     });
 
     test('should return zero statistics when no meetings', async () => {
-      global.chrome.storage.local.get = jest.fn(() =>
-        Promise.resolve({ meeting_durations: [] })
-      );
+      global.chrome.storage.local.get = jest.fn(() => Promise.resolve({ meeting_durations: [] }));
 
       const stats = await DurationTracker.getStatistics();
 
@@ -218,9 +212,7 @@ describe('DurationTracker', () => {
 
     test('should ignore meetings from other days', async () => {
       const today = new Date().toISOString().split('T')[0];
-      const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000)
-        .toISOString()
-        .split('T')[0];
+      const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().split('T')[0];
 
       global.chrome.storage.local.get = jest.fn(() =>
         Promise.resolve({
@@ -348,9 +340,7 @@ describe('DurationTracker', () => {
 
   describe('detectPlatform', () => {
     test('should detect Google Meet', () => {
-      expect(DurationTracker.detectPlatform('https://meet.google.com/abc')).toBe(
-        'Google Meet'
-      );
+      expect(DurationTracker.detectPlatform('https://meet.google.com/abc')).toBe('Google Meet');
     });
 
     test('should detect Zoom', () => {
@@ -358,9 +348,9 @@ describe('DurationTracker', () => {
     });
 
     test('should detect Microsoft Teams', () => {
-      expect(
-        DurationTracker.detectPlatform('https://teams.microsoft.com/l/meetup')
-      ).toBe('Microsoft Teams');
+      expect(DurationTracker.detectPlatform('https://teams.microsoft.com/l/meetup')).toBe(
+        'Microsoft Teams'
+      );
     });
 
     test('should return Other for unrecognized links', () => {

@@ -4,7 +4,21 @@
  */
 
 import { StorageManager } from '../utils/storage.js';
-import { MESSAGE_TYPES, ALARM_NAMES, TIME, BADGE_COLORS } from '../utils/constants.js';
+import {
+  MESSAGE_TYPES,
+  ALARM_NAMES,
+  TIME,
+  BADGE_COLORS,
+  SYNC,
+  ALARM_HORIZON_HOURS,
+  JOIN_CHECK,
+  MEETING_TAB_PATTERNS,
+  STORAGE_KEYS,
+} from '../utils/constants.js';
+import { JoinGuard } from './join-guard.js';
+import { RecapController } from './recap-controller.js';
+import { TranscriptStore } from '../utils/transcript-store.js';
+import { Retention } from '../utils/retention.js';
 import { NotificationManager } from './notification-manager.js';
 import { ConflictDetector } from '../utils/conflict-detector.js';
 import { DailySummary } from './daily-summary.js';
@@ -37,6 +51,24 @@ class PingMeetService {
       return true; // Keep channel open for async response
     });
 
+    // Notice when the user switches caption capture OFF and stop any call that
+    // is being read right now. Watching storage rather than adding a message
+    // from the popup covers every path that can change the setting, including a
+    // sync from another device.
+    chrome.storage.onChanged.addListener((changes, area) => {
+      // Settings normally live in `sync`; `local` is StorageManager's fallback.
+      if (area !== 'sync' && area !== 'local') return;
+      const change = changes[STORAGE_KEYS.SETTINGS];
+      if (!change) return;
+      const wasOn = change.oldValue?.captureCaptions === true;
+      const isOn = change.newValue?.captureCaptions === true;
+      if (wasOn && !isOn) {
+        this.broadcastCaptureStop().catch(error =>
+          logger.warn('Could not stop capture after setting was disabled', error?.message)
+        );
+      }
+    });
+
     // Listen for alarms
     chrome.alarms.onAlarm.addListener(alarm => {
       this.handleAlarm(alarm).catch(error => {
@@ -64,17 +96,36 @@ class PingMeetService {
     // Initialize daily summary
     await DailySummary.init();
 
-    // Set up periodic calendar API sync (every 2 minutes for better reliability)
-    chrome.alarms.create('CALENDAR_API_SYNC', { periodInMinutes: 2 });
+    // ---- Periodic work ----
+    //
+    // These intervals used to be 2/2/15/1 minutes, which meant the service
+    // worker never slept — it defeated MV3's event-driven model entirely and
+    // burned battery, while re-fetching whole day windows to detect changes
+    // Google now hands us as a delta (see sync-window.js).
+    //
+    // Sync is now incremental, so it can be much less frequent without losing
+    // freshness. The 1-minute tick that remains is purely local arithmetic
+    // (badge countdown) with no network I/O.
+    chrome.alarms.create('CALENDAR_API_SYNC', { periodInMinutes: SYNC.API_SYNC_MINUTES });
+    chrome.alarms.create('DOM_SYNC_TRIGGER', { periodInMinutes: SYNC.DOM_SYNC_MINUTES });
+    chrome.alarms.create('TOKEN_HEALTH_CHECK', { periodInMinutes: SYNC.TOKEN_CHECK_MINUTES });
+    chrome.alarms.create('CONNECTIVITY_CHECK', { periodInMinutes: SYNC.CONNECTIVITY_MINUTES });
+    chrome.alarms.create('BADGE_TICK', { periodInMinutes: SYNC.BADGE_TICK_MINUTES });
 
-    // Set up periodic DOM sync trigger (every 2 minutes) for content scripts
-    chrome.alarms.create('DOM_SYNC_TRIGGER', { periodInMinutes: 2 });
+    // Daily auto-delete of meeting data past the retention window. Also run once
+    // now: a user who leaves Chrome closed for a week must not come back to data
+    // that outlived its window waiting for a periodic alarm to tick.
+    chrome.alarms.create('DATA_RETENTION_SWEEP', {
+      periodInMinutes: SYNC.RETENTION_SWEEP_MINUTES,
+    });
+    await Retention.sweep().catch(error => logger.error('Retention sweep failed', error));
 
-    // Set up proactive token refresh (every 15 minutes to keep tokens fresh)
-    chrome.alarms.create('TOKEN_HEALTH_CHECK', { periodInMinutes: 15 });
-
-    // Set up connectivity monitoring (every 1 minute to detect network restoration)
-    chrome.alarms.create('CONNECTIVITY_CHECK', { periodInMinutes: 1 });
+    // Recover any transcript no open tab is still feeding, BEFORE the retention
+    // sweep below can delete it. Closes the browser-quit/crash gap where
+    // tabs.onRemoved never fired and the action items were silently discarded.
+    await RecapController.recoverOrphanedTranscripts().catch(error =>
+      logger.error('Orphan transcript recovery failed', error)
+    );
 
     // Proactively refresh tokens on service worker startup (handles wake from sleep)
     await this.proactiveTokenRefresh();
@@ -148,6 +199,14 @@ class PingMeetService {
         await DurationTracker.stopTracking();
         this.activeMeetingTabId = null;
       }
+
+      // A closing tab is our most reliable "the call ended" signal, and the one
+      // that triggers recap generation. Checked for every tab (not just
+      // activeMeetingTabId) because the session map is keyed independently and
+      // survives service-worker restarts.
+      await RecapController.handleTabClosed(tabId).catch(error =>
+        logger.error('Error handling capture tab close', error)
+      );
     });
 
     // Track when user navigates away from meeting
@@ -160,6 +219,15 @@ class PingMeetService {
           await DurationTracker.stopTracking();
           this.activeMeetingTabId = null;
         }
+      }
+
+      // Navigating a capturing tab elsewhere ends the meeting for our purposes.
+      // Previously only tab-CLOSE triggered a recap, so reusing the meeting tab
+      // (very common) left the transcript buffered with nothing consuming it.
+      if (changeInfo.url) {
+        await RecapController.handleTabNavigated(tabId, changeInfo.url).catch(error =>
+          logger.error('Error handling capture tab navigation', error)
+        );
       }
     });
   }
@@ -360,6 +428,74 @@ class PingMeetService {
       case 'SNOOZE_ALL':
         return { snoozed: await this.handleSnoozeAll(message.minutes || 15) };
 
+      // ---- Caption capture / recap ----
+      // The content script asks permission before observing anything; capture
+      // never starts on inference.
+      case 'CAPTURE_PERMISSION_CHECK':
+        return await RecapController.handlePermissionCheck(message, _sender);
+
+      case 'CAPTION_SEGMENTS':
+        return await RecapController.handleSegments(message);
+
+      case 'CAPTURE_STOP_REQUESTED':
+        // User hit Stop on the in-page pill. Revoke this meeting's approval so
+        // it does not silently resume, then recap what we already have.
+        await RecapController.setMeetingApproval(message.meetingKey, false);
+        if (_sender?.tab?.id) await RecapController.untrackSession(_sender.tab.id);
+        return { stopped: true, recap: await RecapController.generateRecap(message.meetingKey) };
+
+      case 'DISMISS_CAPTURE':
+        await RecapController.dismissMeeting(message.meetingKey);
+        return { dismissed: true };
+
+      case 'APPROVE_CAPTURE':
+        await RecapController.setMeetingApproval(message.meetingKey, true);
+        await this.broadcastCaptureStart(message.meetingKey);
+        return { approved: true };
+
+      case 'LIST_PENDING_TRANSCRIPTS':
+        return { pending: await RecapController.listPendingTranscripts() };
+
+      case 'GENERATE_RECAP_NOW':
+        return await RecapController.generateRecap(message.meetingKey);
+
+      case 'ASSESS_CAPTURABILITY':
+        return await RecapController.assessCapturability(message.event);
+
+      case 'RUN_RETENTION_SWEEP':
+        return await Retention.sweep();
+
+      case 'PURGE_ALL_MEETING_DATA': {
+        const purged = await Retention.purgeAllMeetingData();
+        // Standing consent ("capture every meeting") is itself a decision about
+        // meeting data, so a full purge must revoke it. Leaving it set meant
+        // "delete everything" was immediately followed by a live call rebuilding
+        // a transcript within one flush interval.
+        await RecapController.setConsentMode('ask');
+        // And tell any call that is running right now to stop reading captions —
+        // otherwise the deletion is undone before the user closes the popup.
+        await this.broadcastCaptureStop();
+        return purged;
+      }
+
+      case 'GET_CAPTURE_CONSENT_MODE': {
+        const consent = await RecapController.getConsent();
+        return {
+          mode: consent.mode === 'always' ? 'always' : 'ask',
+          approvedCount: Object.keys(consent.approved || {}).length,
+        };
+      }
+
+      case 'SET_CAPTURE_CONSENT_MODE': {
+        await RecapController.setConsentMode(message.mode);
+        // Withdrawing the blanket grant has to stop the calls that were relying
+        // on it. Without this, every caption batch is silently dropped while the
+        // in-page pill still says "reading captions" — the indicator would be
+        // lying at the exact moment the user just asked for less capture.
+        const stopped = await this.stopDisallowedCaptures();
+        return { mode: message.mode, stopped };
+      }
+
       default:
         return { error: 'Unknown message type' };
     }
@@ -417,10 +553,16 @@ class PingMeetService {
       return true;
     });
 
-    // Keep events that start within the next 24 hours AND have not yet ended.
+    // Keep events inside the alarm horizon that have not yet ended.
+    //
     // Using end time (not start time) means an in-progress meeting stays in the
     // list until it's actually over — e.g. a 10:00–10:30 meeting remains visible
     // until 10:30 rather than vanishing at 10:00.
+    //
+    // The horizon is 36h rather than 24h so that late-night and early-morning
+    // meetings are reminder-eligible from any time of day. With a 24h horizon
+    // and the old midnight-clamped fetch, a 00:15 meeting could not get a
+    // reminder at 23:58 the night before.
     const now = new Date();
     const upcoming = filteredEvents.filter(event => {
       if (!event.startTime) return false;
@@ -430,15 +572,32 @@ class PingMeetService {
         ? new Date(event.endTime)
         : new Date(startTime.getTime() + 60 * TIME.ONE_MINUTE_MS);
       const hoursUntilStart = (startTime - now) / TIME.ONE_HOUR_MS;
-      return endTime > now && hoursUntilStart <= 24;
+      return endTime > now && hoursUntilStart <= ALARM_HORIZON_HOURS;
+    });
+
+    // Drop meetings the user declined or that were cancelled — from EVERY
+    // source, not just the Google API path.
+    //
+    // Previously only scheduleReminder checked this, and only in Google's
+    // shape (`attendees.find(a => a.self)`). So a declined meeting still
+    // appeared in the popup list and counted toward the badge, and DOM-scraped
+    // or Outlook events were never checked at all. Alarming — or even just
+    // showing a countdown — for a meeting you declined trains people to ignore
+    // the extension, which undermines every other feature here.
+    const attending = upcoming.filter(event => {
+      if (this.isDeclinedOrCancelled(event)) {
+        logger.debug(`Filtering out declined/cancelled event: ${event.title || 'Untitled'}`);
+        return false;
+      }
+      return true;
     });
 
     logger.debug(
-      `Processing ${upcoming.length} upcoming events (API status: Google=${apiStatus.google}, Outlook=${apiStatus.outlook})`
+      `Processing ${attending.length} upcoming events (API status: Google=${apiStatus.google}, Outlook=${apiStatus.outlook})`
     );
 
     // Deduplicate events from different sources (same event in Google and Outlook)
-    const uniqueEvents = this.deduplicateEvents(upcoming);
+    const uniqueEvents = this.deduplicateEvents(attending);
 
     logger.debug(`${uniqueEvents.length} unique events after deduplication`);
 
@@ -463,9 +622,10 @@ class PingMeetService {
     // Store events (with conflict info)
     await StorageManager.saveEvents(uniqueEvents);
 
-    // Schedule alarms for each event
+    // Schedule alarms for each event. Pass the full set so contextual lead
+    // time can spot back-to-back meetings without re-reading storage per event.
     for (const event of uniqueEvents) {
-      await this.scheduleReminder(event);
+      await this.scheduleReminder(event, uniqueEvents);
     }
 
     // Update badge with count (show warning color if conflicts)
@@ -473,18 +633,135 @@ class PingMeetService {
   }
 
   /**
+   * Tell any open meeting tab that capture has just been approved, so it can
+   * start without the user having to reload the call.
+   *
+   * @param {string} meetingKey
+   */
+  async broadcastCaptureStart(meetingKey) {
+    try {
+      const tabs = await chrome.tabs.query({ url: MEETING_TAB_PATTERNS });
+      for (const tab of tabs) {
+        try {
+          await chrome.tabs.sendMessage(tab.id, { type: 'CAPTURE_START', meetingKey });
+          await RecapController.trackSession(meetingKey, tab.id, { url: tab.url });
+        } catch {
+          // No content script in that tab yet — it will ask on next load.
+        }
+      }
+    } catch (error) {
+      logger.warn('Could not broadcast capture start', error?.message);
+    }
+  }
+
+  /**
+   * Tell every open meeting tab to stop reading captions immediately.
+   *
+   * The in-page pill is the whole privacy contract for this feature: while it
+   * says "reading captions", it must be true, and when the user revokes consent
+   * it must stop saying it. handleSegments already drops batches once consent is
+   * gone, so no data was being kept — but the reader kept observing the DOM and
+   * kept claiming it was capturing, which is the part that matters to trust.
+   */
+  async broadcastCaptureStop() {
+    try {
+      const tabs = await chrome.tabs.query({ url: MEETING_TAB_PATTERNS });
+      for (const tab of tabs) {
+        try {
+          await chrome.tabs.sendMessage(tab.id, { type: 'CAPTURE_STOP' });
+          await RecapController.untrackSession(tab.id);
+        } catch {
+          // No content script in that tab — nothing to stop.
+        }
+      }
+    } catch (error) {
+      logger.warn('Could not broadcast capture stop', error?.message);
+    }
+  }
+
+  /**
+   * Stop only the captures that are no longer permitted, leaving individually
+   * approved meetings alone.
+   *
+   * @returns {Promise<number>} how many sessions were stopped
+   */
+  async stopDisallowedCaptures() {
+    let stopped = 0;
+    try {
+      const disallowed = await RecapController.findDisallowedSessions();
+      for (const { tabId, meetingKey, reason } of disallowed) {
+        try {
+          await chrome.tabs.sendMessage(tabId, { type: 'CAPTURE_STOP' });
+        } catch {
+          // Tab gone or no content script — untracking below is still correct.
+        }
+        await RecapController.untrackSession(tabId);
+        stopped += 1;
+        logger.debug(`Stopped capture for ${meetingKey} (${reason})`);
+      }
+    } catch (error) {
+      logger.warn('Could not stop disallowed captures', error?.message);
+    }
+    return stopped;
+  }
+
+  /**
+   * Is this an event the user has declined, or that has been cancelled?
+   *
+   * Every calendar source expresses this differently, and until now only
+   * Google's shape was checked:
+   *   - Google API:  attendees[self].responseStatus === 'declined'
+   *   - Outlook API: event.responseStatus.response, hoisted to myResponseStatus
+   *   - Either API:  status === 'cancelled' / isCancelled
+   *   - DOM readers: whatever the scraper managed to capture, if anything
+   *
+   * Checking all of them in one place means adding a new source can't
+   * accidentally reintroduce reminders for meetings the user said no to.
+   *
+   * @param {Object} event
+   * @returns {boolean}
+   */
+  isDeclinedOrCancelled(event) {
+    if (!event) return true;
+
+    // Cancelled, in either provider's vocabulary.
+    if (event.status === 'cancelled' || event.isCancelled === true) return true;
+
+    // Outlook: the user's own response, hoisted by parseOutlookEvents.
+    if (event.myResponseStatus === 'declined') return true;
+
+    // Google: the attendee entry flagged as the current user.
+    const selfAttendee = (event.attendees || []).find(a => a.self);
+    if (selfAttendee?.responseStatus === 'declined') return true;
+
+    // DOM scrapers may set an explicit flag; honour it if present.
+    if (event.declined === true) return true;
+
+    return false;
+  }
+
+  /**
    * Schedule a reminder alarm for an event
    */
-  async scheduleReminder(event) {
+  /**
+   * @param {Object} event the event to schedule
+   * @param {Array<Object>} [siblings] the full event set, for adjacency checks.
+   *        Passed in by callers that already hold the list — scheduleReminder is
+   *        called in a loop, so reading storage per-event would be an N+1.
+   */
+  async scheduleReminder(event, siblings = null) {
     if (!event.startTime) {
       logger.warn('Event has no start time', event);
       return;
     }
 
-    // Skip notifications for declined meetings
-    const userAttendee = event.attendees?.find(a => a.self);
-    if (userAttendee?.responseStatus === 'declined') {
-      logger.debug(`Skipping reminder for declined meeting: ${event.title || 'Untitled'}`);
+    // Defence in depth: handleNewEvents already filters these out, but
+    // loadStoredEvents replays whatever is on disk (possibly written by an
+    // older version), so re-check here rather than trusting the caller.
+    if (this.isDeclinedOrCancelled(event)) {
+      logger.debug(
+        `Skipping reminder for declined/cancelled meeting: ${event.title || 'Untitled'}`
+      );
       return;
     }
 
@@ -510,7 +787,18 @@ class PingMeetService {
     }
 
     const settings = await StorageManager.getSettings();
-    const offsetMinutes = this.computeReminderOffset(event, settings);
+    const baseOffset = this.computeReminderOffset(event, settings);
+
+    // Layer contextual adjustments (back-to-back, travel, presenting) on top of
+    // the static/VIP offset. Needs the full event set to spot adjacency.
+    const context = siblings ?? (await StorageManager.getEvents());
+    const { minutes: offsetMinutes, reasons } = JoinGuard.computeLeadTime(
+      event,
+      context,
+      settings,
+      baseOffset
+    );
+
     const reminderTime = new Date(startTime.getTime() - offsetMinutes * TIME.ONE_MINUTE_MS);
 
     // Only schedule if reminder time is in the future
@@ -523,10 +811,122 @@ class PingMeetService {
       // This ensures we can retrieve it when the alarm fires
       await StorageManager.saveEvent(alarmName, event);
 
-      logger.debug(`Scheduled reminder for "${event.title}" at ${reminderTime.toLocaleString()}`);
+      logger.debug(
+        `Scheduled reminder for "${event.title}" at ${reminderTime.toLocaleString()} ` +
+          `(${offsetMinutes}m lead${reasons.length ? `: ${reasons.join(', ')}` : ''})`
+      );
+
+      await this.schedulePreflight(event, startTime, settings);
     } else {
       logger.debug(`Reminder time already passed for "${event.title}"`);
     }
+  }
+
+  /**
+   * Schedule the pre-flight check that runs shortly before the meeting starts.
+   * Separate from the reminder alarm because it must fire close to start time
+   * regardless of how far ahead the reminder was set.
+   *
+   * @param {Object} event
+   * @param {Date} startTime
+   * @param {Object} settings
+   */
+  async schedulePreflight(event, startTime, settings) {
+    if (!settings.joinPreflight || !event.meetingLink) return;
+
+    const when = startTime.getTime() - JOIN_CHECK.PREFLIGHT_LEAD_SECONDS * 1000;
+    if (when <= Date.now()) return;
+
+    const alarmName = `${ALARM_NAMES.PREFLIGHT_PREFIX}${this.generateAlarmName(event)}`;
+    await chrome.alarms.create(alarmName, { when });
+    await StorageManager.saveEvent(alarmName, event);
+  }
+
+  /**
+   * Run the pre-flight checks and, if anything is wrong, tell the user while
+   * there's still time to act on it.
+   *
+   * @param {Object} event
+   */
+  async runPreflight(event) {
+    const connection = await CalendarAPI.getConnections();
+    const conns = connection[CalendarAPI.STORAGE_KEY] || {};
+    // Use the account matching this event's source, so a Google event isn't
+    // checked against an Outlook identity.
+    const calendarEmail = String(event.source || '').startsWith('outlook')
+      ? conns.outlook?.email || null
+      : conns.google?.email || null;
+
+    const result = await JoinGuard.preflight(event, calendarEmail);
+
+    // Persist the corrected link so the Join button and auto-open use the
+    // account-scoped URL rather than the raw one.
+    if (result.correctedLink && result.correctedLink !== event.meetingLink) {
+      const alarmName = this.generateAlarmName(event);
+      const stored = await StorageManager.getEvent(alarmName);
+      if (stored) {
+        stored.meetingLink = result.correctedLink;
+        await StorageManager.saveEvent(alarmName, stored);
+      }
+      const events = await StorageManager.getEvents();
+      const match = events.find(e => this.generateAlarmName(e) === alarmName);
+      if (match) {
+        match.meetingLink = result.correctedLink;
+        await StorageManager.saveEvents(events);
+      }
+    }
+
+    if (result.warnings.length > 0) {
+      await chrome.notifications.create(`pingmeet_preflight_${Date.now()}`, {
+        type: 'basic',
+        iconUrl: chrome.runtime.getURL('assets/icons/icon-128.png'),
+        title: `⚠️ Check before joining: ${event.title || 'Meeting'}`,
+        message: result.warnings.join('\n'),
+        priority: 2,
+      });
+    }
+  }
+
+  /**
+   * Schedule the "did you actually join?" check.
+   *
+   * @param {Object} event
+   * @param {Object} settings
+   */
+  async scheduleJoinVerification(event, settings) {
+    if (!settings.verifyJoin || !event.meetingLink) return;
+
+    const alarmName = `${ALARM_NAMES.JOINCHECK_PREFIX}${this.generateAlarmName(event)}`;
+    const when = Date.now() + JOIN_CHECK.VERIFY_DELAY_SECONDS * 1000;
+
+    await chrome.alarms.create(alarmName, { when });
+    await StorageManager.saveEvent(alarmName, event);
+    logger.debug(`Join verification scheduled for "${event.title}"`);
+  }
+
+  /**
+   * Check whether the user got into the meeting, and re-alert if not.
+   *
+   * @param {Object} event
+   */
+  async runJoinVerification(event) {
+    const outcome = await JoinGuard.verifyJoin(event, e => NotificationManager.isMeetingTabOpen(e));
+
+    if (!outcome.shouldRealert) {
+      logger.debug(`Join verification for "${event.title}": ${outcome.reason}`);
+      return;
+    }
+
+    logger.debug(`No meeting tab for "${event.title}" after start — re-alerting`);
+
+    // Mark it so the notification copy can be blunter than the first reminder,
+    // and so DND suppression is bypassed: this is now a meeting in progress
+    // that the user is missing, not an advance warning.
+    await NotificationManager.triggerAttention({
+      ...event,
+      _isRealert: true,
+      _vip: true,
+    });
   }
 
   /**
@@ -565,14 +965,66 @@ class PingMeetService {
     if (alarm.name === 'TOKEN_HEALTH_CHECK') {
       logger.debug('Token health check alarm fired');
       await this.proactiveTokenRefresh();
+      // Try to RECAP orphans before sweeping them. Sweeping first would delete
+      // the transcript — and with it the action items the user wanted — without
+      // ever having tried to generate them.
+      await RecapController.recoverOrphanedTranscripts().catch(error =>
+        logger.warn('Orphan recovery failed', error?.message)
+      );
+      await TranscriptStore.sweepStale().catch(error =>
+        logger.warn('Transcript sweep failed', error?.message)
+      );
+      return;
+    }
+
+    if (alarm.name === 'DATA_RETENTION_SWEEP') {
+      const result = await Retention.sweep();
+      logger.debug(`Retention sweep removed ${result.total} item(s)`);
+      return;
+    }
+
+    // Navigate-away grace expired.
+    if (alarm.name.startsWith(ALARM_NAMES.RECAP_GRACE_PREFIX)) {
+      await RecapController.handleRecapGrace(alarm.name);
+      return;
+    }
+
+    // End-of-meeting recap backstop, for a tab the user never closed.
+    if (alarm.name.startsWith(ALARM_NAMES.RECAP_DUE_PREFIX)) {
+      await RecapController.handleRecapBackstop(alarm.name);
+      return;
+    }
+
+    // Pre-flight: validate the join link/account just before start.
+    if (alarm.name.startsWith(ALARM_NAMES.PREFLIGHT_PREFIX)) {
+      const event = await StorageManager.getEvent(alarm.name);
+      if (event) {
+        await this.runPreflight(event);
+        await StorageManager.removeEvent(alarm.name);
+      }
+      return;
+    }
+
+    // Join verification: did a meeting tab actually open?
+    if (alarm.name.startsWith(ALARM_NAMES.JOINCHECK_PREFIX)) {
+      const event = await StorageManager.getEvent(alarm.name);
+      if (event) {
+        await this.runJoinVerification(event);
+        await StorageManager.removeEvent(alarm.name);
+      }
       return;
     }
 
     // Handle connectivity check alarm
     if (alarm.name === 'CONNECTIVITY_CHECK') {
       await this.checkAndHandleConnectivity();
-      // Piggy-back the badge countdown on this 1-min alarm so the "Xm" tick
-      // stays current without burning an extra alarm slot.
+      return;
+    }
+
+    // Badge countdown tick — local arithmetic only, no network I/O, which is
+    // why it can safely stay at 1-minute granularity while the network-bound
+    // alarms backed off.
+    if (alarm.name === 'BADGE_TICK') {
       try {
         const events = await StorageManager.getEvents();
         // Count meetings that haven't ended yet (consistent with the list,
@@ -605,6 +1057,11 @@ class PingMeetService {
         event._vip = true;
       }
       await NotificationManager.triggerAttention(event);
+
+      // Close the loop: check shortly afterwards whether the user actually got
+      // into the meeting. A dismissed-and-forgotten reminder used to be
+      // indistinguishable from one that worked.
+      await this.scheduleJoinVerification(event, settings);
 
       // Cleanup stored event data using alarm name
       await StorageManager.removeEvent(alarm.name);
@@ -815,7 +1272,7 @@ class PingMeetService {
     logger.debug(`Loading ${events.length} stored events`);
 
     for (const event of events) {
-      await this.scheduleReminder(event);
+      await this.scheduleReminder(event, events);
     }
   }
 
@@ -927,20 +1384,28 @@ class PingMeetService {
 
     logger.debug(`Detected ${removedEvents.length} removed event(s), cleaning up alarms...`);
 
-    // Cancel alarms for removed events
+    // Cancel alarms for removed events — including the pre-flight and
+    // join-verification alarms derived from the same name, which would
+    // otherwise fire for a meeting that no longer exists.
     let canceledCount = 0;
     for (const event of removedEvents) {
       const alarmName = this.generateAlarmName(event);
-      if (alarmName) {
-        const wasCleared = await chrome.alarms.clear(alarmName);
+      if (!alarmName) continue;
+
+      const derived = [
+        alarmName,
+        `${ALARM_NAMES.PREFLIGHT_PREFIX}${alarmName}`,
+        `${ALARM_NAMES.JOINCHECK_PREFIX}${alarmName}`,
+      ];
+
+      for (const name of derived) {
+        const wasCleared = await chrome.alarms.clear(name);
         if (wasCleared) {
           canceledCount++;
-          logger.debug(`Canceled alarm for removed event: ${event.title}`);
-
-          // Also remove stored event data
-          await StorageManager.removeEvent(alarmName);
+          await StorageManager.removeEvent(name);
         }
       }
+      logger.debug(`Canceled alarms for removed event: ${event.title}`);
     }
 
     logger.debug(`Cleaned up ${canceledCount} alarm(s) for removed events`);
@@ -961,17 +1426,24 @@ class PingMeetService {
         // Clear and re-save unique events
         await chrome.storage.local.set({ events: uniqueEvents });
 
-        // Clear all existing meeting alarms and reschedule
+        // Clear all existing meeting alarms and reschedule. Includes the
+        // derived pre-flight / join-check alarms, which embed the meeting alarm
+        // name and would otherwise fire for an event just deduplicated away.
         const alarms = await chrome.alarms.getAll();
         for (const alarm of alarms) {
-          if (alarm.name.startsWith('meeting_')) {
+          const isMeetingAlarm =
+            alarm.name.startsWith(ALARM_NAMES.MEETING_PREFIX) ||
+            alarm.name.startsWith(ALARM_NAMES.PREFLIGHT_PREFIX) ||
+            alarm.name.startsWith(ALARM_NAMES.JOINCHECK_PREFIX);
+          if (isMeetingAlarm) {
             await chrome.alarms.clear(alarm.name);
+            await StorageManager.removeEvent(alarm.name);
           }
         }
 
         // Reschedule unique events
         for (const event of uniqueEvents) {
-          await this.scheduleReminder(event);
+          await this.scheduleReminder(event, uniqueEvents);
         }
       }
     } catch (error) {
@@ -1040,6 +1512,11 @@ service.init();
 // worker up at launch.
 chrome.runtime.onStartup.addListener(() => {
   logger.debug('Browser startup detected — refreshing tokens and re-syncing');
+  // Browser launch is the clearest signal that any buffered transcript belongs
+  // to a call that is over — tabs.onRemoved may never have fired on shutdown.
+  RecapController.recoverOrphanedTranscripts().catch(error =>
+    logger.error('Startup orphan recovery failed', error)
+  );
   service
     .proactiveTokenRefresh()
     .then(() => service.syncFromCalendarAPI())

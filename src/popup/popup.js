@@ -10,6 +10,16 @@ import { ReportGenerator } from '../utils/report-generator.js';
 import { CalendarAPI } from '../utils/calendar-api.js';
 import { AIInsights } from '../utils/ai-insights.js';
 import { SettingsView } from './settings-view.js';
+import { ActionItems } from '../utils/action-items.js';
+import { TranscriptStore } from '../utils/transcript-store.js';
+import { Retention } from '../utils/retention.js';
+
+/**
+ * Bump this whenever the calendar-list post-processing changes (e.g. dedupe
+ * rules). Any cached list produced by an older version is discarded on the next
+ * popup open rather than being served for up to 24 hours.
+ */
+const CALENDAR_CACHE_VERSION = 2;
 
 class PopupUI {
   constructor() {
@@ -42,6 +52,10 @@ class PopupUI {
     await this.updateAIStatus();
     await this.updateDndBar();
     await this.updateHealthLine();
+    await this.renderRecaps();
+    await this.renderPendingTranscripts();
+    await this.updateCaptureConsent();
+    await this.updateRetentionStatus();
 
     // Auto-refresh every 30 seconds
     setInterval(() => {
@@ -49,6 +63,9 @@ class PopupUI {
       this.updateDurationStats();
       this.updateDndBar();
       this.updateHealthLine();
+      this.renderRecaps();
+      this.renderPendingTranscripts();
+      this.updateCaptureConsent();
     }, 30000);
   }
 
@@ -95,9 +112,569 @@ class PopupUI {
 
       el.textContent = parts.join(' · ');
       el.classList.toggle('warning', hasWarning);
+
+      this.renderAuthCard(providers);
     } catch (error) {
       logger.error('Error updating health line', error);
       el.textContent = '';
+    }
+  }
+
+  /**
+   * List transcripts that were captured but have no recap yet — almost always a
+   * failed LLM call — with a button to retry.
+   *
+   * This exists because the failure notification says "the transcript is kept so
+   * you can retry from the popup", and until now there was nothing in the popup
+   * to click. Shipped copy should not promise a control that doesn't exist.
+   */
+  async renderPendingTranscripts() {
+    const section = document.getElementById('pendingTranscripts');
+    const list = document.getElementById('pendingList');
+    if (!section || !list) return;
+
+    let pending = [];
+    try {
+      const response = await chrome.runtime.sendMessage({ type: 'LIST_PENDING_TRANSCRIPTS' });
+      pending = response?.pending || [];
+    } catch {
+      section.classList.add('hidden');
+      return;
+    }
+
+    if (pending.length === 0) {
+      section.classList.add('hidden');
+      return;
+    }
+
+    section.classList.remove('hidden');
+    list.innerHTML = '';
+
+    for (const item of pending) {
+      const row = document.createElement('div');
+      row.className = 'pending-item';
+
+      const age = Math.max(0, Math.round((Date.now() - item.updatedAt) / 60000));
+      const ageText = age < 60 ? `${age}m ago` : `${Math.round(age / 60)}h ago`;
+
+      row.innerHTML = `
+        <div class="pending-item-body">
+          <div class="pending-item-title">${this.escapeHtml(item.title)}</div>
+          <div class="pending-item-meta">${item.lines} caption line(s) · captured ${this.escapeHtml(ageText)}</div>
+        </div>`;
+
+      const btn = document.createElement('button');
+      btn.className = 'auth-card-btn primary';
+      btn.textContent = 'Generate';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'Generating…';
+        try {
+          const result = await chrome.runtime.sendMessage({
+            type: 'GENERATE_RECAP_NOW',
+            meetingKey: item.meetingKey,
+          });
+          if (!result?.success) {
+            // Say why rather than silently reverting the button.
+            btn.textContent = 'Failed';
+            btn.title = result?.error || result?.reason || 'Unknown error';
+            setTimeout(() => {
+              btn.textContent = 'Generate';
+              btn.disabled = false;
+            }, 2500);
+            return;
+          }
+        } catch (error) {
+          logger.warn('Generate recap failed', error?.message);
+          btn.textContent = 'Generate';
+          btn.disabled = false;
+          return;
+        }
+        await this.renderRecaps();
+        await this.renderPendingTranscripts();
+      });
+
+      row.appendChild(btn);
+      list.appendChild(row);
+    }
+  }
+
+  /**
+   * Show when cleanup last ran and what it removed.
+   *
+   * A retention promise the user cannot verify is just a claim, so surface the
+   * evidence rather than only the setting.
+   */
+  /**
+   * Reflect the stored consent mode into the Settings control.
+   *
+   * Read from the service worker rather than from a local copy: the mode can
+   * also be set from the in-call prompt's "capture every meeting" checkbox, and
+   * a stale Settings view would then let the user "confirm" a value that isn't
+   * the one in force.
+   */
+  async updateConsentModeControl() {
+    const select = document.getElementById('captureConsentMode');
+    const hint = document.getElementById('captureConsentModeHint');
+    if (!select) return;
+
+    try {
+      const state = await chrome.runtime.sendMessage({ type: 'GET_CAPTURE_CONSENT_MODE' });
+      const mode = state?.mode === 'always' ? 'always' : 'ask';
+      select.value = mode;
+      if (hint) {
+        hint.textContent =
+          mode === 'always'
+            ? 'Every eligible browser meeting is captured without asking. Switch back to "Ask me" at any time — that also stops any call currently being captured under this setting.'
+            : 'You will be asked once per meeting. Meetings you already approved individually are unaffected.';
+      }
+    } catch (error) {
+      logger.warn('Could not read capture consent mode', error?.message);
+    }
+  }
+
+  async updateRetentionStatus() {
+    const el = document.getElementById('retentionLastSweep');
+    if (!el) return;
+
+    try {
+      const last = await Retention.getLastSweep();
+      if (!last) {
+        el.textContent = 'Cleanup has not run yet.';
+        return;
+      }
+
+      const ageMin = Math.round((Date.now() - last.at) / 60000);
+      const when =
+        ageMin < 60
+          ? `${Math.max(0, ageMin)}m ago`
+          : ageMin < 60 * 24
+            ? `${Math.round(ageMin / 60)}h ago`
+            : `${Math.round(ageMin / (60 * 24))}d ago`;
+
+      const total = Object.values(last.removed || {}).reduce((sum, n) => sum + (n || 0), 0);
+      el.textContent = total
+        ? `Last cleanup ${when} — removed ${total} item(s).`
+        : `Last cleanup ${when} — nothing was old enough to remove.`;
+    } catch {
+      el.textContent = '';
+    }
+  }
+
+  /**
+   * Render the "Action Items" list from stored recaps.
+   *
+   * Hidden entirely when the feature is off and there is nothing to show, so it
+   * doesn't occupy space for users who never opted in.
+   */
+  async renderRecaps() {
+    const section = document.getElementById('recapSection');
+    const list = document.getElementById('recapList');
+    if (!section || !list) return;
+
+    const recaps = await ActionItems.list();
+    const settings = this.settings || (await StorageManager.getSettings());
+
+    if (recaps.length === 0) {
+      if (!settings.captureCaptions) {
+        section.classList.add('hidden');
+        return;
+      }
+      section.classList.remove('hidden');
+      list.innerHTML = `<div class="calendar-list-empty">
+        No action items yet.
+        <span class="setting-hint">Turn on captions during a call and approve capture to get them.</span>
+      </div>`;
+      return;
+    }
+
+    section.classList.remove('hidden');
+    list.innerHTML = '';
+
+    for (const recap of recaps) {
+      const card = document.createElement('div');
+      card.className = 'recap-card';
+
+      const when = recap.startTime
+        ? new Date(recap.startTime).toLocaleString([], {
+            month: 'short',
+            day: 'numeric',
+            hour: 'numeric',
+            minute: '2-digit',
+          })
+        : '';
+
+      const openCount = (recap.items || []).filter(i => !i.done).length;
+      // A merged recap covers more than one capture segment — say so, otherwise
+      // a user who rejoined a call can't tell why the summary reads oddly.
+      const partsNote = recap.partCount > 1 ? ` · ${recap.partCount} segments` : '';
+
+      card.innerHTML = `
+        <div class="recap-card-head">
+          <div>
+            <div class="recap-title">${this.escapeHtml(recap.title)}</div>
+            <div class="recap-meta">${this.escapeHtml(when)}${
+              openCount ? ` · ${openCount} open` : ' · all done'
+            }${partsNote}</div>
+          </div>
+          <div class="recap-card-actions">
+            <button class="recap-icon-btn" data-copy="${this.escapeHtml(recap.meetingKey)}" title="Copy as markdown">Copy</button>
+            <button class="recap-icon-btn" data-remove="${this.escapeHtml(recap.meetingKey)}" title="Delete recap">×</button>
+          </div>
+        </div>
+        ${
+          recap.transcriptTruncated
+            ? '<div class="recap-warning">Transcript was truncated — earlier parts of the call may be missing.</div>'
+            : ''
+        }
+        ${recap.summary ? `<div class="recap-summary">${this.escapeHtml(recap.summary)}</div>` : ''}
+      `;
+
+      const itemsWrap = document.createElement('div');
+      itemsWrap.className = 'recap-items';
+
+      if (!recap.items?.length) {
+        itemsWrap.innerHTML =
+          '<div class="recap-empty">No commitments were captured in this call.</div>';
+      } else {
+        recap.items.forEach((item, index) => {
+          const row = document.createElement('label');
+          row.className = `recap-item${item.done ? ' done' : ''}`;
+          row.innerHTML = `
+            <input type="checkbox" ${item.done ? 'checked' : ''}
+                   data-toggle="${this.escapeHtml(recap.meetingKey)}" data-index="${index}" />
+            <span class="recap-item-body">
+              <span class="recap-action">${this.escapeHtml(item.action)}</span>
+              ${
+                item.owner || item.due
+                  ? `<span class="recap-item-meta">${this.escapeHtml(
+                      [item.owner, item.due ? `due ${item.due}` : null].filter(Boolean).join(' · ')
+                    )}</span>`
+                  : ''
+              }
+              ${
+                // The verbatim quote is what makes an extracted item
+                // trustworthy — without it the user has to take the model's
+                // word for a commitment they may not remember making.
+                item.quote
+                  ? `<span class="recap-quote">“${this.escapeHtml(item.quote)}”</span>`
+                  : ''
+              }
+            </span>`;
+          itemsWrap.appendChild(row);
+        });
+      }
+
+      card.appendChild(itemsWrap);
+      list.appendChild(card);
+    }
+
+    this.wireRecapHandlers(list);
+  }
+
+  /** Wire up per-recap controls after a render. */
+  wireRecapHandlers(list) {
+    list.querySelectorAll('input[data-toggle]').forEach(cb => {
+      cb.addEventListener('change', async () => {
+        await ActionItems.toggleItem(cb.dataset.toggle, parseInt(cb.dataset.index, 10));
+        await this.renderRecaps();
+      });
+    });
+
+    list.querySelectorAll('button[data-copy]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const recaps = await ActionItems.list();
+        const recap = recaps.find(r => r.meetingKey === btn.dataset.copy);
+        if (!recap) return;
+        try {
+          await navigator.clipboard.writeText(ActionItems.toMarkdown(recap));
+          btn.textContent = 'Copied';
+          setTimeout(() => (btn.textContent = 'Copy'), 1200);
+        } catch (error) {
+          logger.warn('Clipboard write failed', error?.message);
+        }
+      });
+    });
+
+    list.querySelectorAll('button[data-remove]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        await ActionItems.remove(btn.dataset.remove);
+        await this.renderRecaps();
+      });
+    });
+  }
+
+  /**
+   * Show the capture consent prompt when a capturable meeting is open and not
+   * yet approved — and, just as importantly, explain when a meeting CANNOT be
+   * captured because it's running in a desktop app.
+   */
+  async updateCaptureConsent() {
+    const panel = document.getElementById('captureConsent');
+    if (!panel) return;
+
+    const settings = this.settings || (await StorageManager.getSettings());
+    if (!settings.captureCaptions) {
+      panel.classList.add('hidden');
+      return;
+    }
+
+    // Find a meeting that is currently in progress.
+    const now = Date.now();
+    const current = (this.events || []).find(e => {
+      const start = new Date(e.startTime).getTime();
+      const end = e.endTime ? new Date(e.endTime).getTime() : start + 3600_000;
+      return now >= start - 5 * 60_000 && now <= end;
+    });
+
+    if (!current) {
+      panel.classList.add('hidden');
+      return;
+    }
+
+    let assessment;
+    try {
+      assessment = await chrome.runtime.sendMessage({
+        type: 'ASSESS_CAPTURABILITY',
+        event: current,
+      });
+    } catch {
+      panel.classList.add('hidden');
+      return;
+    }
+
+    const title = document.getElementById('captureConsentTitle');
+    const body = document.getElementById('captureConsentBody');
+    const approveBtn = document.getElementById('captureApproveBtn');
+    const dismissBtn = document.getElementById('captureDismissBtn');
+    const alwaysWrap = document.getElementById('captureAlwaysChk')?.parentElement;
+
+    // The service worker owns the meeting key — never re-derive it here. The two
+    // sides disagreeing is what let an approval be recorded under a key the
+    // content script never asked about.
+    const meetingKey = assessment?.meetingKey;
+
+    // Already handled? Then stop asking. This is the fix for the prompt
+    // reappearing on every popup open: dismissing the panel used to be a
+    // cosmetic classList change with nothing persisted behind it, so the next
+    // render put it straight back.
+    if (assessment?.dismissed && !assessment?.approved) {
+      panel.classList.add('hidden');
+      return;
+    }
+
+    panel.classList.remove('hidden');
+
+    if (!assessment?.capturable) {
+      // Say plainly why, rather than letting the feature look broken.
+      title.textContent = 'Action items unavailable for this call';
+      approveBtn.classList.add('hidden');
+      dismissBtn.classList.remove('hidden');
+      dismissBtn.textContent = 'Dismiss';
+      if (alwaysWrap) alwaysWrap.classList.add('hidden');
+
+      if (assessment?.reason === 'desktop_app') {
+        body.textContent =
+          `This ${assessment.platformLabel} meeting is running in the desktop app, which ` +
+          `no extension can read. Join it in your browser instead to capture action items.`;
+      } else if (assessment?.reason === 'no_meeting_link') {
+        body.textContent = 'This meeting has no video link, so there are no captions to read.';
+      } else {
+        body.textContent = 'Capture supports Google Meet plus the Zoom and Teams web clients only.';
+      }
+
+      dismissBtn.onclick = async () => {
+        await chrome.runtime.sendMessage({ type: 'DISMISS_CAPTURE', meetingKey });
+        panel.classList.add('hidden');
+      };
+      return;
+    }
+
+    // Approved and running — show status and a way to stop, not another prompt.
+    if (assessment.approved) {
+      panel.classList.add('capture-active');
+      title.textContent = assessment.standing
+        ? 'Capturing — every meeting is approved'
+        : 'Capturing this call';
+      body.textContent =
+        `PingMeet is reading ${assessment.platformLabel} captions for "${current.title}". ` +
+        `Action items appear below when the call ends. If nothing is captured, check that ` +
+        `captions are switched on in the call.`;
+
+      approveBtn.classList.add('hidden');
+      if (alwaysWrap) alwaysWrap.classList.add('hidden');
+
+      dismissBtn.classList.remove('hidden');
+      dismissBtn.textContent = 'Stop capturing';
+      dismissBtn.onclick = async () => {
+        dismissBtn.disabled = true;
+        try {
+          // Revoke, then recap whatever was captured up to this point.
+          await chrome.runtime.sendMessage({ type: 'CAPTURE_STOP_REQUESTED', meetingKey });
+          await chrome.runtime.sendMessage({ type: 'DISMISS_CAPTURE', meetingKey });
+        } finally {
+          dismissBtn.disabled = false;
+          await this.renderRecaps();
+          await this.updateCaptureConsent();
+        }
+      };
+      return;
+    }
+
+    // Not yet approved — ask.
+    panel.classList.remove('capture-active');
+    approveBtn.classList.remove('hidden');
+    dismissBtn.classList.remove('hidden');
+    dismissBtn.textContent = 'Not now';
+    if (alwaysWrap) alwaysWrap.classList.remove('hidden');
+
+    title.textContent = 'Capture action items from this call?';
+    body.textContent =
+      `PingMeet will read ${assessment.platformLabel} captions for "${current.title}" and ` +
+      `extract action items when the call ends. Turn captions on in the call for this to work. ` +
+      `Nothing is recorded, and the transcript is deleted once the action items exist.`;
+
+    approveBtn.onclick = async () => {
+      approveBtn.disabled = true;
+      const always = document.getElementById('captureAlwaysChk')?.checked;
+      try {
+        if (always) {
+          await chrome.runtime.sendMessage({ type: 'SET_CAPTURE_CONSENT_MODE', mode: 'always' });
+        }
+        await chrome.runtime.sendMessage({ type: 'APPROVE_CAPTURE', meetingKey });
+      } catch (error) {
+        logger.warn('Approve capture failed', error?.message);
+      } finally {
+        approveBtn.disabled = false;
+        // Re-render so the panel flips to the "capturing" state immediately.
+        await this.updateCaptureConsent();
+      }
+    };
+
+    dismissBtn.onclick = async () => {
+      await chrome.runtime.sendMessage({ type: 'DISMISS_CAPTURE', meetingKey });
+      panel.classList.add('hidden');
+    };
+  }
+
+  /**
+   * Render the auth health card.
+   *
+   * Shows at most one provider — the most urgent — because two stacked cards in
+   * a 400px popup is worse than one clear instruction. Priority:
+   *   needs_reauth > degraded > enforced-policy notice.
+   * A fully healthy connection renders nothing; the compact health line above
+   * already covers that case.
+   *
+   * @param {Array<Object>} providers from CalendarAPI.getHealthSnapshot()
+   */
+  renderAuthCard(providers) {
+    const card = document.getElementById('authCard');
+    if (!card) return;
+
+    const rank = p => {
+      if (p.needsReauth || p.state === 'needs_reauth') return 3;
+      if (p.state === 'degraded') return 2;
+      if (p.policy?.detected) return 1;
+      return 0;
+    };
+
+    const worst = (providers || []).reduce((acc, p) => (rank(p) > rank(acc || {}) ? p : acc), null);
+
+    if (!worst || rank(worst) === 0) {
+      card.classList.add('hidden');
+      return;
+    }
+
+    const titleEl = document.getElementById('authCardTitle');
+    const reasonEl = document.getElementById('authCardReason');
+    const reconnectBtn = document.getElementById('authCardReconnect');
+    const retryBtn = document.getElementById('authCardRetry');
+
+    card.classList.remove('hidden', 'state-degraded', 'state-needs-reauth', 'state-policy');
+
+    const who = worst.email ? `${worst.label} (${worst.email})` : worst.label;
+    const needsReauth = worst.needsReauth || worst.state === 'needs_reauth';
+
+    if (needsReauth) {
+      card.classList.add('state-needs-reauth');
+      titleEl.textContent = `${who} needs reconnecting`;
+    } else if (worst.state === 'degraded') {
+      card.classList.add('state-degraded');
+      titleEl.textContent = `${who} — sync is retrying`;
+    } else {
+      card.classList.add('state-policy');
+      titleEl.textContent = `${who} — enforced re-authorisation`;
+    }
+
+    reasonEl.textContent = worst.reason || '';
+
+    // Reconnect only makes sense when a human actually has to act. Offering it
+    // during a transient failure invites needless re-logins — the exact habit
+    // this whole change set is trying to break.
+    if (needsReauth) {
+      reconnectBtn.classList.remove('hidden');
+      reconnectBtn.textContent = worst.email ? `Reconnect ${worst.email}` : 'Reconnect';
+      reconnectBtn.onclick = () => this.handleAuthCardReconnect(worst);
+    } else {
+      reconnectBtn.classList.add('hidden');
+      reconnectBtn.onclick = null;
+    }
+
+    if (worst.state === 'degraded') {
+      retryBtn.classList.remove('hidden');
+      retryBtn.onclick = () => this.handleAuthCardRetry(retryBtn);
+    } else {
+      retryBtn.classList.add('hidden');
+      retryBtn.onclick = null;
+    }
+  }
+
+  /**
+   * One-click reconnect straight from the card — no trip to Settings.
+   * @param {Object} provider health-snapshot entry
+   */
+  async handleAuthCardReconnect(provider) {
+    const btn = document.getElementById('authCardReconnect');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Reconnecting…';
+    }
+    try {
+      const result = await CalendarAPI.reconnect(provider.provider, provider.authMode);
+      if (result?.success) {
+        await chrome.runtime.sendMessage({ type: 'TRIGGER_DOM_SYNC' });
+      } else {
+        logger.warn('Reconnect from auth card failed', result?.error);
+      }
+    } catch (error) {
+      logger.error('Reconnect from auth card threw', error);
+    } finally {
+      if (btn) btn.disabled = false;
+      await this.updateHealthLine();
+      await this.updateCalendarConnectionStatus();
+    }
+  }
+
+  /**
+   * Force an immediate sync attempt rather than waiting for the next alarm.
+   * @param {HTMLElement} btn
+   */
+  async handleAuthCardRetry(btn) {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Retrying…';
+    }
+    try {
+      await chrome.runtime.sendMessage({ type: 'TRIGGER_DOM_SYNC' });
+    } catch (error) {
+      logger.warn('Retry from auth card failed', error?.message);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Retry now';
+      }
+      await this.updateHealthLine();
     }
   }
 
@@ -131,6 +708,64 @@ class PopupUI {
     this.safeAddEventListener('settingsBtn', 'click', () => this.showSettings());
     this.safeAddEventListener('backBtn', 'click', () => this.showMain());
     this.safeAddEventListener('saveBtn', 'click', () => this.saveSettings());
+
+    // Clear all recaps.
+    this.safeAddEventListener('recapClearBtn', 'click', async () => {
+      await ActionItems.clearAll();
+      await this.renderRecaps();
+    });
+
+    // Hard purge of any buffered transcripts. Deliberately a single obvious
+    // control — a user who changes their mind about capture needs one way out,
+    // not a hunt through settings.
+    // Nuclear option: forget every meeting immediately. Deliberately confirmed,
+    // because unlike the retention window this is not reversible.
+    this.safeAddEventListener('purgeAllDataBtn', 'click', async e => {
+      const btn = e.currentTarget;
+      if (!confirm('Delete all action items, recaps, transcripts and meeting history now?')) {
+        return;
+      }
+      const result = await chrome.runtime.sendMessage({ type: 'PURGE_ALL_MEETING_DATA' });
+      btn.textContent = `Deleted (${result?.removedKeys ?? 0} entries)`;
+      setTimeout(() => (btn.textContent = 'Delete all meeting data now'), 2500);
+      await this.renderRecaps();
+      await this.updateRetentionStatus();
+    });
+
+    this.safeAddEventListener('purgeTranscriptsBtn', 'click', async e => {
+      const btn = e.currentTarget;
+      const count = await TranscriptStore.purgeAll();
+      btn.textContent = count ? `Deleted ${count} transcript(s)` : 'Nothing stored';
+      setTimeout(() => (btn.textContent = 'Delete all stored transcripts now'), 2000);
+    });
+    // Consent mode applies immediately rather than waiting for Save. Withdrawing
+    // consent is the kind of thing that should take effect the moment it is
+    // asked for, not after a second confirming click.
+    this.safeAddEventListener('captureConsentMode', 'change', async e => {
+      const select = e.currentTarget;
+      const mode = select.value === 'always' ? 'always' : 'ask';
+      const hint = document.getElementById('captureConsentModeHint');
+      select.disabled = true;
+      try {
+        const result = await chrome.runtime.sendMessage({
+          type: 'SET_CAPTURE_CONSENT_MODE',
+          mode,
+        });
+        await this.updateConsentModeControl();
+        if (hint && mode === 'ask' && result?.stopped > 0) {
+          hint.textContent = `Stopped capturing ${result.stopped} call(s) that were running under "capture every meeting". ${hint.textContent}`;
+        }
+      } catch (error) {
+        logger.warn('Could not change capture consent mode', error?.message);
+        if (hint) hint.textContent = 'Could not save that — try again.';
+        // Put the control back to the value actually in force, so it never shows
+        // a setting that was not applied.
+        await this.updateConsentModeControl();
+      } finally {
+        select.disabled = false;
+      }
+    });
+
     this.safeAddEventListener('weeklyReportBtn', 'click', () => this.viewWeeklyReport());
 
     // Calendar filter buttons
@@ -244,7 +879,12 @@ class PopupUI {
     if (!forceFetch) {
       const cached = await chrome.storage.local.get('googleCalendarsCache');
       const c = cached.googleCalendarsCache;
-      if (c && Date.now() - c.fetchedAt < 24 * 60 * 60 * 1000) {
+      // The cache must record which dedupe version produced it. Without this,
+      // an existing user keeps seeing the duplicate "Holidays in India" rows for
+      // up to 24 hours after the fix ships, because the stale pre-dedupe list is
+      // served straight from storage and CalendarAPI.dedupeCalendars never runs.
+      const isFresh = c && Date.now() - c.fetchedAt < 24 * 60 * 60 * 1000;
+      if (isFresh && c.dedupeVersion === CALENDAR_CACHE_VERSION) {
         list = c.calendars;
       }
     }
@@ -270,7 +910,11 @@ class PopupUI {
       }
       list = result.calendars;
       await chrome.storage.local.set({
-        googleCalendarsCache: { calendars: list, fetchedAt: Date.now() },
+        googleCalendarsCache: {
+          calendars: list,
+          fetchedAt: Date.now(),
+          dedupeVersion: CALENDAR_CACHE_VERSION,
+        },
       });
     }
 
@@ -1245,10 +1889,18 @@ class PopupUI {
     const userStatus = userAttendee?.responseStatus || 'needsAction';
     const isDeclined = userStatus === 'declined';
 
-    // Action buttons
+    // Action buttons.
+    //
+    // Only render the join affordance for a link the browser can actually open.
+    // A `tel:`/`sip:`/`callto:` href (which some calendars supply as the first
+    // conference entry point) renders a button that appears clickable and then
+    // does nothing at all — worse than showing no button. Scheme-relative or
+    // scheme-less values are equally bad: they resolve against the popup's own
+    // chrome-extension:// origin.
+    const joinUrl = this.webOpenableLink(event.meetingLink);
     const meetingLinkHtml =
-      event.meetingLink && !isDeclined
-        ? `<a href="${event.meetingLink}" class="event-link" target="_blank" title="Join meeting"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 10l4-4M7 4h5v5M4 7v5h5"/></svg></a>`
+      joinUrl && !isDeclined
+        ? `<a href="${this.escapeHtml(joinUrl)}" class="event-link" target="_blank" rel="noopener noreferrer" title="Join meeting"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 10l4-4M7 4h5v5M4 7v5h5"/></svg></a>`
         : '';
 
     const declineButtonHtml =
@@ -1357,6 +2009,31 @@ class PopupUI {
   /**
    * Escape HTML to prevent XSS
    */
+  /**
+   * Normalise a meeting link to something the browser can open in a new tab, or
+   * null if it cannot.
+   *
+   * Accepts only http/https. Everything else — tel:, sip:, callto:, and the
+   * javascript:/data: schemes an attacker-controlled calendar description could
+   * smuggle in — is rejected.
+   *
+   * @param {string|null|undefined} link
+   * @returns {string|null}
+   */
+  webOpenableLink(link) {
+    if (typeof link !== 'string') return null;
+    const trimmed = link.trim();
+    if (!trimmed) return null;
+    try {
+      const url = new URL(trimmed);
+      return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
+    } catch {
+      // Not an absolute URL. Relative values would resolve against the popup's
+      // own chrome-extension:// origin, so they are never safe to render.
+      return null;
+    }
+  }
+
   escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
@@ -1410,6 +2087,11 @@ class PopupUI {
   showSettings() {
     document.getElementById('mainView').classList.add('hidden');
     document.getElementById('settingsView').classList.remove('hidden');
+    // Refresh on every open: the mode can change from the in-call prompt while
+    // Settings is closed, and showing a stale consent value is worse than
+    // showing none.
+    this.updateConsentModeControl();
+    this.updateRetentionStatus();
   }
 
   /**

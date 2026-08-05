@@ -77,6 +77,24 @@
         </div>
         <div class="health-line" id="healthLine" aria-live="polite"></div>
 
+        <!--
+          Auth health card. Only rendered when there is something the user needs
+          to know or act on — a degraded/failed connection, or an enforced
+          re-auth cadence. A healthy connection stays represented by the compact
+          health line above, so this doesn't become permanent furniture.
+        -->
+        <div class="auth-card hidden" id="authCard" role="status" aria-live="polite">
+          <div class="auth-card-head">
+            <span class="auth-card-dot" id="authCardDot"></span>
+            <span class="auth-card-title" id="authCardTitle"></span>
+          </div>
+          <div class="auth-card-reason" id="authCardReason"></div>
+          <div class="auth-card-actions">
+            <button class="auth-card-btn primary hidden" id="authCardReconnect">Reconnect</button>
+            <button class="auth-card-btn hidden" id="authCardRetry">Retry now</button>
+          </div>
+        </div>
+
         <!-- DND / Focus mode quick-control -->
         <div class="dnd-bar" id="dndBar">
           <div class="dnd-status">
@@ -109,8 +127,11 @@
           </div>
         </div>
 
-        <div class="duration-stats" id="durationStats"
-          title="Time you've actually spent in meetings you joined via PingMeet's “Join Meeting” button. It is not your scheduled meeting time.">
+        <div
+          class="duration-stats"
+          id="durationStats"
+          title="Time you've actually spent in meetings you joined via PingMeet's “Join Meeting” button. It is not your scheduled meeting time."
+        >
           <div class="stat-item">
             <span class="stat-label">Today:</span>
             <span class="stat-value" id="todayDuration">0m</span>
@@ -121,7 +142,8 @@
           </div>
         </div>
         <p class="duration-stats-hint">
-          Time spent in meetings you joined via PingMeet. Shows 0m until you join a meeting using the reminder's “Join Meeting” button.
+          Time spent in meetings you joined via PingMeet. Shows 0m until you join a meeting using
+          the reminder's “Join Meeting” button.
         </p>
 
         <!-- AI Insights Accordion (collapsed by default) -->
@@ -274,6 +296,49 @@
           <div class="events-list" id="eventsList">
             <div class="loading">Loading events...</div>
           </div>
+        </section>
+
+        <!--
+          Consent prompt. Appears only while a capturable meeting is open and
+          the user has not yet approved it. Capture never starts without this
+          being acted on — a meeting being open is not consent.
+        -->
+        <section class="capture-consent hidden" id="captureConsent">
+          <div class="capture-consent-head">
+            <span class="capture-dot"></span>
+            <strong id="captureConsentTitle">Capture action items?</strong>
+          </div>
+          <div class="capture-consent-body" id="captureConsentBody"></div>
+          <div class="capture-consent-actions">
+            <button class="auth-card-btn primary" id="captureApproveBtn">
+              Capture this meeting
+            </button>
+            <button class="auth-card-btn" id="captureDismissBtn">Not now</button>
+          </div>
+          <label class="capture-always">
+            <input type="checkbox" id="captureAlwaysChk" />
+            <span>Don't ask again — capture every meeting</span>
+          </label>
+        </section>
+
+        <!--
+          Transcripts captured but not yet turned into action items — normally
+          a failed LLM call. Gives the retry the failure notification promises;
+          without this, that notification was telling users to click something
+          that didn't exist.
+        -->
+        <section class="pending-transcripts hidden" id="pendingTranscripts">
+          <div class="pending-head">Captured, not yet processed</div>
+          <div class="pending-list" id="pendingList"></div>
+        </section>
+
+        <!-- Recaps: action items extracted after calls ended. -->
+        <section class="events-section" id="recapSection">
+          <div class="events-header">
+            <h2 class="section-title">Action Items</h2>
+            <button class="sync-now-btn" id="recapClearBtn" title="Clear all recaps">Clear</button>
+          </div>
+          <div class="recap-list" id="recapList"></div>
         </section>
       </main>
 
@@ -712,6 +777,120 @@
               <div class="setting-hint">
                 External meetings: 5 min · Internal: 2 min · Solo: 1 min
               </div>
+            </div>
+
+            <div class="setting-item">
+              <label class="checkbox-label">
+                <input type="checkbox" id="contextualLeadTime" checked />
+                <span>Contextual lead time</span>
+              </label>
+              <div class="setting-hint">
+                Shorten for back-to-back calls, add travel time for room bookings, add setup time
+                when you're the organiser.
+              </div>
+              <label class="inline-number">
+                Travel buffer
+                <input type="number" id="travelBufferMinutes" min="0" max="60" />
+                min
+              </label>
+            </div>
+
+            <div class="setting-item">
+              <label class="checkbox-label">
+                <input type="checkbox" id="joinPreflight" checked />
+                <span>Check join link before start</span>
+              </label>
+              <div class="setting-hint">
+                30s before, verify the link looks valid and warn if Chrome is signed in as a
+                different account than the calendar.
+              </div>
+            </div>
+
+            <div class="setting-item">
+              <label class="checkbox-label">
+                <input type="checkbox" id="verifyJoin" checked />
+                <span>Alert again if you didn't join</span>
+              </label>
+              <div class="setting-hint">
+                If no meeting tab opens within 90s of the reminder, alert again. Catches the
+                reminder you dismissed and then forgot.
+              </div>
+            </div>
+
+            <div class="setting-item">
+              <label class="checkbox-label">
+                <input type="checkbox" id="escalateWhenIdle" checked />
+                <span>Escalate when away or locked</span>
+              </label>
+              <div class="setting-hint">
+                Louder, repeated alert when the screen is locked or you've been idle — the moments a
+                meeting is most likely to be missed.
+              </div>
+            </div>
+
+            <div class="setting-item capture-setting">
+              <label class="checkbox-label">
+                <input type="checkbox" id="captureCaptions" />
+                <span>Capture action items from calls</span>
+              </label>
+              <div class="setting-hint">
+                Reads the meeting's own <strong>live captions</strong> (you must turn captions on in
+                the call) and asks your configured AI provider to extract action items when the call
+                ends. No audio or video is ever recorded.
+              </div>
+              <div class="setting-warning">
+                <strong>Works in the browser only.</strong> Google Meet, plus the Zoom and Teams
+                <em>web</em> clients. Meetings held in the Zoom or Teams <em>desktop apps</em>
+                cannot be captured — no extension can read a native app.
+              </div>
+              <div class="setting-warning">
+                This reads what other people say. Make sure that's appropriate for your calls and
+                your workplace policy. PingMeet shows an on-screen indicator while active, and
+                deletes the transcript as soon as the action items are generated. Requires your own
+                AI API key below.
+              </div>
+
+              <!--
+                Consent mode. This is deliberately here and not only on the
+                in-call prompt: "capture every meeting" used to be grantable only
+                from a checkbox in that prompt, with no control anywhere that put
+                it back. A consent setting you can switch on but not off is a bug,
+                so this is the reversible home for it.
+              -->
+              <label for="captureConsentMode">Ask before capturing</label>
+              <select id="captureConsentMode">
+                <option value="ask">Ask me for each meeting</option>
+                <option value="always">Capture every meeting automatically</option>
+              </select>
+              <div class="setting-hint" id="captureConsentModeHint" aria-live="polite"></div>
+
+              <button class="auth-card-btn" id="purgeTranscriptsBtn" type="button">
+                Delete all stored transcripts now
+              </button>
+            </div>
+
+            <!--
+              Retention. Applies to ALL meeting data, not just recaps — see
+              retention.js for the full list of stores it sweeps.
+            -->
+            <div class="setting-item capture-setting">
+              <label for="dataRetentionDays">Auto-delete meeting data after</label>
+              <select id="dataRetentionDays">
+                <option value="7">7 days</option>
+                <option value="30">30 days</option>
+                <option value="90">90 days</option>
+                <option value="0">Never (I'll delete it myself)</option>
+              </select>
+              <div class="setting-hint">
+                Applies to action items, recaps, meeting-time history, cached calendar events,
+                stored reminder payloads, and old capture approvals. Runs once a day and on startup.
+                Transcripts are always deleted as soon as action items are generated, whatever this
+                is set to.
+              </div>
+              <div class="setting-hint" id="retentionLastSweep"></div>
+              <button class="auth-card-btn" id="purgeAllDataBtn" type="button">
+                Delete all meeting data now
+              </button>
             </div>
 
             <div class="setting-item">
@@ -1181,6 +1360,170 @@
               </div>
             </details>
 
+            <!-- Meeting Action Items -->
+            <details class="help-accordion">
+              <summary class="help-summary">
+                <svg
+                  class="help-icon-svg"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                >
+                  <path d="M3 4h10M3 8h10M3 12h6" />
+                </svg>
+                <span>Action Items from Meetings</span>
+                <svg
+                  class="chevron"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path d="M4 6l4 4 4-4" />
+                </svg>
+              </summary>
+              <div class="help-content">
+                <p>
+                  PingMeet can read the captions a meeting already shows on screen and turn them
+                  into action items when the call ends.
+                </p>
+
+                <p><strong>Setting it up</strong></p>
+                <ol>
+                  <li>Add an AI API key in the AI section above — the feature needs one to work</li>
+                  <li>Turn on "Capture captions for action items"</li>
+                  <li>
+                    Join a meeting in your browser and <strong>turn captions on in the call</strong>
+                  </li>
+                  <li>Approve capture when PingMeet asks — it asks once per meeting</li>
+                </ol>
+                <p class="help-note">
+                  Turning the setting on is not enough on its own — each meeting is approved
+                  separately. To stop being asked, set <strong>"Ask before capturing"</strong> to
+                  "Capture every meeting automatically" in Settings, or tick "Don't ask again" on
+                  the prompt. You can switch back to being asked in Settings whenever you like.
+                </p>
+                <p class="help-note">
+                  Turning captions on is the step people miss. No captions on screen means there is
+                  nothing to read, and you will get an empty recap.
+                </p>
+
+                <p><strong>Where the action items appear</strong></p>
+                <ul>
+                  <li>In the "Action Items" list on the main popup screen, newest first</li>
+                  <li>Tick items off as you do them; ticks are remembered</li>
+                  <li>"Copy" puts the recap on your clipboard as Markdown</li>
+                </ul>
+
+                <p><strong>When they are generated</strong></p>
+                <ul>
+                  <li>When you close or leave the meeting tab</li>
+                  <li>
+                    Shortly after the meeting's scheduled end, if you leave the tab open — so a call
+                    that runs over is not cut short
+                  </li>
+                  <li>
+                    If you navigate away and come back within about 2 minutes, capture simply
+                    continues — looking something up mid-call does not end it
+                  </li>
+                  <li>
+                    Anything captured but not yet processed shows under "Captured, not yet
+                    processed", with a Generate button
+                  </li>
+                </ul>
+
+                <p><strong>Supported meetings</strong></p>
+                <ul>
+                  <li>Google Meet, Zoom and Microsoft Teams — <strong>in the browser</strong></li>
+                  <li>
+                    The Zoom and Teams <strong>desktop apps cannot be captured</strong>. No browser
+                    extension can see inside them. Join in the browser if you want action items.
+                  </li>
+                </ul>
+
+                <p><strong>Privacy</strong></p>
+                <ul>
+                  <li>Off by default, and every meeting is approved separately</li>
+                  <li>A visible indicator with a Stop button appears while capture is active</li>
+                  <li>Caption text is deleted as soon as the action items exist</li>
+                  <li>
+                    Caption text <em>is</em> sent to the AI provider you configured, using your own
+                    key — see the
+                    <a href="privacy-policy.html" target="_blank">Privacy Policy</a> for exactly
+                    what leaves your browser
+                  </li>
+                </ul>
+              </div>
+            </details>
+
+            <!-- Data & Retention -->
+            <details class="help-accordion">
+              <summary class="help-summary">
+                <svg
+                  class="help-icon-svg"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                >
+                  <path
+                    d="M8 2c3 0 5 .9 5 2s-2 2-5 2-5-.9-5-2 2-2 5-2zM3 4v8c0 1.1 2 2 5 2s5-.9 5-2V4"
+                  />
+                </svg>
+                <span>Your Data &amp; Deleting It</span>
+                <svg
+                  class="chevron"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path d="M4 6l4 4 4-4" />
+                </svg>
+              </summary>
+              <div class="help-content">
+                <p>
+                  Everything stays in your browser. There is no PingMeet server holding your
+                  meetings.
+                </p>
+                <p><strong>Automatic deletion</strong></p>
+                <ul>
+                  <li>
+                    Action items, recaps, duration history and cached events are deleted after
+                    <strong>30 days</strong> by default. Change it to 7, 30, 90 days or "never"
+                    above.
+                  </li>
+                  <li>
+                    Caption transcripts are deleted as soon as action items are generated,
+                    regardless of that setting. A leftover transcript from a browser crash is
+                    cleaned up within 6 hours.
+                  </li>
+                </ul>
+                <p><strong>Deleting it yourself</strong></p>
+                <ul>
+                  <li>
+                    <strong>Delete all stored transcripts now</strong> — drops any caption text
+                    buffered right now
+                  </li>
+                  <li>
+                    <strong>Delete all meeting data now</strong> — removes action items, recaps,
+                    transcripts, duration history and cached events immediately. It also stops any
+                    capture in progress. Your calendar connection and preferences are kept, so you
+                    don't have to set things up again.
+                  </li>
+                </ul>
+              </div>
+            </details>
+
             <!-- Troubleshooting -->
             <details class="help-accordion">
               <summary class="help-summary">
@@ -1225,6 +1568,27 @@
                 <ul>
                   <li>Ensure the meeting has a video link (Zoom, Meet, Teams)</li>
                   <li>Check if the link is in the event description or location</li>
+                </ul>
+                <p><strong>Join button missing or not opening?</strong></p>
+                <ul>
+                  <li>
+                    The join button only appears for links the browser can open. A dial-in-only
+                    meeting has no joinable link, so no button is shown.
+                  </li>
+                  <li>Declined meetings don't show a join button — that's deliberate.</li>
+                  <li>
+                    If the meeting is dial-in only, the phone number is in the event details in your
+                    calendar.
+                  </li>
+                </ul>
+                <p><strong>No action items after a call?</strong></p>
+                <ul>
+                  <li>
+                    Captions must be turned on <em>inside the meeting</em> — that's the usual cause
+                  </li>
+                  <li>Check you approved capture for that meeting</li>
+                  <li>An AI API key is required; without one, capture never starts</li>
+                  <li>Zoom and Teams desktop apps can't be captured — join in the browser</li>
                 </ul>
               </div>
             </details>

@@ -55,6 +55,22 @@
   box-sizing: border-box;
 }
 
+/**
+ * The root element must carry the width too, not just <body>.
+ *
+ * Chrome sizes an extension popup from the DOCUMENT (<html>), not from <body>.
+ * With a width only on <body>, <html> stretched to the popup's 800px maximum
+ * while the content stayed at 500px — leaving a dead 300px white column on the
+ * right (exactly 800 - 500). Constraining <html> makes the popup shrink-wrap to
+ * the content.
+ *
+ * Deliberately NOT using overflow-x: hidden here: that would paper over any
+ * genuine future overflow instead of letting it show up as a scrollbar.
+ */
+html {
+  width: 500px;
+}
+
 body {
   width: 500px;
   min-height: 420px;
@@ -230,6 +246,110 @@ body {
 .health-line.warning {
   color: var(--accent-warning, #ff6600);
   opacity: 1;
+}
+
+/* ---- Auth health card ----
+   Surfaces WHY sync is failing plus a one-click fix. Previously the only clue
+   a connection had died was a `title` tooltip on a hidden button, which made a
+   silent token failure indistinguishable from "no meetings today". */
+.auth-card {
+  margin: 8px 14px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default, #e0e0e0);
+  background: var(--bg-subtle, #fafafa);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.auth-card.state-degraded {
+  border-color: var(--accent-warning, #ff6600);
+  background: rgba(255, 102, 0, 0.06);
+}
+
+.auth-card.state-needs-reauth {
+  border-color: #d93025;
+  background: rgba(217, 48, 37, 0.06);
+}
+
+.auth-card.state-policy {
+  border-color: #1a73e8;
+  background: rgba(26, 115, 232, 0.06);
+}
+
+.auth-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 4px;
+}
+
+.auth-card-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--text-secondary, #888);
+}
+
+.state-degraded .auth-card-dot {
+  background: var(--accent-warning, #ff6600);
+}
+
+.state-needs-reauth .auth-card-dot {
+  background: #d93025;
+}
+
+.state-policy .auth-card-dot {
+  background: #1a73e8;
+}
+
+.auth-card-title {
+  font-weight: 600;
+  color: var(--text-primary, #202124);
+}
+
+.auth-card-reason {
+  color: var(--text-secondary, #5f6368);
+}
+
+.auth-card-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.auth-card-actions:empty {
+  display: none;
+}
+
+.auth-card-btn {
+  border: 1px solid var(--border-default, #dadce0);
+  background: transparent;
+  color: var(--text-primary, #202124);
+  border-radius: 4px;
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.auth-card-btn:hover {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.auth-card-btn.primary {
+  background: #1a73e8;
+  border-color: #1a73e8;
+  color: #fff;
+}
+
+.auth-card-btn.primary:hover {
+  background: #1765cc;
+}
+
+.auth-card-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .sync-now-btn {
@@ -1803,6 +1923,279 @@ body {
 }
 
 .hours-row input[type='number'] {
+  width: 56px;
+  padding: 4px 6px;
+  font-size: 12px;
+  border: 1px solid var(--border-default);
+  border-radius: 4px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+
+/* ============================================
+   MEETING RECAP / ACTION ITEMS
+   ============================================ */
+
+.recap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 14px 12px;
+}
+
+.recap-card {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  background: var(--bg-primary);
+}
+
+.recap-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.recap-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.recap-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.recap-card-actions {
+  display: flex;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.recap-icon-btn {
+  border: 1px solid var(--border-default);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.recap-icon-btn:hover {
+  background: var(--bg-hover);
+}
+
+.recap-summary {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  margin-top: 8px;
+}
+
+/* Shown when the transcript hit its cap — the recap may be missing the earlier
+   part of the call, and pretending otherwise would be misleading. */
+.recap-warning {
+  font-size: 11px;
+  color: var(--accent-warning);
+  margin-top: 6px;
+}
+
+.recap-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.recap-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.recap-item.done .recap-action {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.recap-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.recap-action {
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.recap-item-meta {
+  font-size: 11px;
+  color: var(--text-accent);
+}
+
+/* The verbatim snippet an item came from. Without it the user has to take the
+   model's word for a commitment they may not remember making. */
+.recap-quote {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-style: italic;
+  line-height: 1.4;
+}
+
+.recap-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ---- Pending transcripts (retry surface) ---- */
+
+.pending-transcripts {
+  margin: 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-warning);
+  border-radius: var(--radius-md);
+  background: rgba(217, 119, 6, 0.06);
+}
+
+.pending-head {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  margin-bottom: 8px;
+}
+
+.pending-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pending-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pending-item-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.pending-item-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pending-item-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* ---- Capture consent prompt ---- */
+
+.capture-consent {
+  margin: 8px 14px 0;
+  padding: 12px;
+  border: 1px solid var(--accent-primary);
+  border-radius: var(--radius-md);
+  background: rgba(37, 99, 235, 0.05);
+}
+
+/* Approved-and-running state: green, so "we are reading your call" never looks
+   like an ordinary blue prompt. */
+.capture-consent.capture-active {
+  border-color: var(--accent-success);
+  background: rgba(5, 150, 105, 0.06);
+}
+
+.capture-active .capture-dot {
+  background: var(--accent-success);
+}
+
+.capture-consent-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.capture-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-primary);
+  flex: 0 0 auto;
+}
+
+.capture-consent-body {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  margin-top: 6px;
+}
+
+.capture-consent-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.capture-always {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+/* Settings block for capture — visually separated because it carries a
+   different privacy weight from every other toggle. */
+.capture-setting {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 10px;
+}
+
+.setting-warning {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  background: var(--bg-tertiary);
+  border-left: 3px solid var(--accent-warning);
+  padding: 6px 8px;
+  border-radius: 3px;
+  margin-top: 6px;
+}
+
+/* A number input sitting inline with its label, for single-value settings that
+   don't warrant their own row (e.g. travel buffer minutes). */
+.inline-number {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.inline-number input[type='number'] {
   width: 56px;
   padding: 4px 6px;
   font-size: 12px;

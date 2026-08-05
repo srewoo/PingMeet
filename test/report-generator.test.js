@@ -44,7 +44,7 @@ describe('ReportGenerator', () => {
 
     mockPlatformBreakdown = {
       'Google Meet': 240,
-      'Zoom': 150,
+      Zoom: 150,
       'Microsoft Teams': 60,
     };
 
@@ -438,4 +438,3 @@ describe('ReportGenerator', () => {
     });
   });
 });
-

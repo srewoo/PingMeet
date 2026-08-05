@@ -1,0 +1,207 @@
+/**
+ * Provider-agnostic LLM client.
+ *
+ * Why this exists: ai-insights.js hardcodes the same prompt three times, once
+ * per provider (callOpenAIAPI / callAnthropicAPI / callGoogleAPI), with the
+ * request shape and the prompt text tangled together. Adding a second AI feature
+ * by copying that fork would mean six copies of a prompt to keep in sync.
+ *
+ * This exposes one `complete({ system, user })` call and keeps the per-provider
+ * request/response differences — and only those — in one place. It reuses the
+ * user's existing stored key; PingMeet never ships or proxies a key of its own.
+ */
+
+import { AI_CONFIG } from './constants.js';
+import { logger } from './logger.js';
+
+export class LLMClient {
+  static ENDPOINTS = {
+    openai: 'https://api.openai.com/v1/chat/completions',
+    anthropic: 'https://api.anthropic.com/v1/messages',
+    google: 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
+  };
+
+  /** Read the user's stored provider config (key, model, provider, endpoint). */
+  static async getConfig() {
+    const data = await chrome.storage.local.get(AI_CONFIG.STORAGE_KEY);
+    return data[AI_CONFIG.STORAGE_KEY] || null;
+  }
+
+  /**
+   * Is a usable BYO key configured? Action items are LLM-only, so this gates
+   * the whole feature — we say so plainly in the UI rather than silently
+   * producing nothing.
+   */
+  static async isConfigured() {
+    const config = await this.getConfig();
+    return !!config?.apiKey && !!config?.provider;
+  }
+
+  /**
+   * Run one completion.
+   *
+   * @param {Object} opts
+   * @param {string} opts.system  system / instruction text
+   * @param {string} opts.user    the user turn
+   * @param {number} [opts.maxTokens]
+   * @param {number} [opts.temperature] low by default — extraction, not prose
+   * @returns {Promise<{success: boolean, text?: string, error?: string}>}
+   */
+  static async complete({ system, user, maxTokens = 1200, temperature = 0.2 }) {
+    const config = await this.getConfig();
+    if (!config?.apiKey) {
+      return { success: false, error: 'No API key configured' };
+    }
+
+    try {
+      let text;
+      switch (config.provider) {
+        case 'openai':
+        case 'custom':
+          text = await this.callOpenAI(config, { system, user, maxTokens, temperature });
+          break;
+        case 'anthropic':
+          text = await this.callAnthropic(config, { system, user, maxTokens, temperature });
+          break;
+        case 'google':
+          text = await this.callGoogle(config, { system, user, maxTokens, temperature });
+          break;
+        default:
+          return { success: false, error: `Unsupported provider: ${config.provider}` };
+      }
+      return { success: true, text };
+    } catch (error) {
+      logger.error('LLM completion failed', error);
+      return { success: false, error: error.message };
+    }
+  }
+
+  static async callOpenAI(config, { system, user, maxTokens, temperature }) {
+    const endpoint = config.customEndpoint || this.ENDPOINTS.openai;
+    const body = {
+      model: config.model,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      max_tokens: maxTokens,
+    };
+    // o1-family reasoning models reject temperature outright.
+    if (!String(config.model || '').startsWith('o1')) {
+      body.temperature = temperature;
+    }
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error(await this.readError(response));
+
+    const data = await response.json();
+    return data.choices?.[0]?.message?.content || '';
+  }
+
+  static async callAnthropic(config, { system, user, maxTokens, temperature }) {
+    const response = await fetch(this.ENDPOINTS.anthropic, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': config.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: config.model,
+        max_tokens: maxTokens,
+        temperature,
+        // Anthropic takes the system prompt as a top-level field, not a message.
+        system,
+        messages: [{ role: 'user', content: user }],
+      }),
+    });
+    if (!response.ok) throw new Error(await this.readError(response));
+
+    const data = await response.json();
+    return data.content?.[0]?.text || '';
+  }
+
+  static async callGoogle(config, { system, user, maxTokens, temperature }) {
+    const endpoint = this.ENDPOINTS.google.replace('{model}', config.model);
+    const response = await fetch(`${endpoint}?key=${encodeURIComponent(config.apiKey)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ parts: [{ text: user }] }],
+        generationConfig: { temperature, maxOutputTokens: maxTokens },
+      }),
+    });
+    if (!response.ok) throw new Error(await this.readError(response));
+
+    const data = await response.json();
+    return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  }
+
+  /** Pull the most useful message out of a provider error body. */
+  static async readError(response) {
+    try {
+      const body = await response.json();
+      return body?.error?.message || body?.error || `API error ${response.status}`;
+    } catch {
+      return `API error ${response.status}`;
+    }
+  }
+
+  /**
+   * Extract a JSON value from a model response.
+   *
+   * Models wrap JSON in prose or ```json fences no matter how firmly you ask
+   * them not to, so parse defensively: try the whole string, then the outermost
+   * fenced block, then the outermost bracket pair.
+   *
+   * @param {string} text
+   * @returns {any|null} parsed value, or null if nothing parsed
+   */
+  static parseJSON(text) {
+    if (!text || typeof text !== 'string') return null;
+
+    const attempts = [];
+    attempts.push(text.trim());
+
+    const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fence) attempts.push(fence[1].trim());
+
+    // Bracket extraction, ordered by whichever delimiter opens FIRST.
+    //
+    // Order matters: for `{"summary":"ok","items":[]}` a naive array-first match
+    // grabs the inner `[]` and returns an empty array — losing the whole object.
+    // Whichever bracket appears earliest is the outermost structure.
+    const firstObj = text.indexOf('{');
+    const firstArr = text.indexOf('[');
+    const objMatch = text.match(/\{[\s\S]*\}/);
+    const arrMatch = text.match(/\[[\s\S]*\]/);
+
+    const objectFirst = firstObj !== -1 && (firstArr === -1 || firstObj < firstArr);
+    if (objectFirst) {
+      if (objMatch) attempts.push(objMatch[0]);
+      if (arrMatch) attempts.push(arrMatch[0]);
+    } else {
+      if (arrMatch) attempts.push(arrMatch[0]);
+      if (objMatch) attempts.push(objMatch[0]);
+    }
+
+    for (const candidate of attempts) {
+      try {
+        return JSON.parse(candidate);
+      } catch {
+        // try the next shape
+      }
+    }
+
+    logger.warn('Could not parse JSON from model response');
+    return null;
+  }
+}

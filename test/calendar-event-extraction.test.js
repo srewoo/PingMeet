@@ -47,7 +47,7 @@ describe('Calendar Event Extraction - Google Calendar', () => {
   describe('extractTitle', () => {
     test('should extract title from aria-label', () => {
       const mockElement = {
-        getAttribute: jest.fn((attr) => {
+        getAttribute: jest.fn(attr => {
           if (attr === 'aria-label') return 'Team Standup, Monday 3pm';
           return null;
         }),
@@ -64,7 +64,7 @@ describe('Calendar Event Extraction - Google Calendar', () => {
 
     test('should extract title from data-tooltip', () => {
       const mockElement = {
-        getAttribute: jest.fn((attr) => {
+        getAttribute: jest.fn(attr => {
           if (attr === 'data-tooltip') return 'Sprint Planning Meeting';
           return null;
         }),
@@ -130,7 +130,7 @@ describe('Calendar Event Extraction - Google Calendar', () => {
     test('should handle ISO date strings', () => {
       const isoString = '2025-12-18T17:30:00Z';
       const date = new Date(isoString);
-      
+
       expect(date.getUTCHours()).toBe(17);
       expect(date.getUTCMinutes()).toBe(30);
     });
@@ -138,7 +138,7 @@ describe('Calendar Event Extraction - Google Calendar', () => {
     test('should return null for invalid time', () => {
       const invalidTime = 'No time here';
       const timeMatch = invalidTime.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
-      
+
       expect(timeMatch).toBeNull();
     });
   });
@@ -181,7 +181,7 @@ describe('Calendar Event Extraction - Google Calendar', () => {
       const mockElement = {
         innerHTML: '',
         textContent: '',
-        querySelector: jest.fn((selector) => {
+        querySelector: jest.fn(selector => {
           if (selector === 'a[href*="meet.google.com"]') {
             return { href: 'https://meet.google.com/xyz-test-link' };
           }
@@ -209,8 +209,9 @@ describe('Calendar Event Extraction - Google Calendar', () => {
         parentElement: parentElement,
       };
 
-      const anchor = mockElement.querySelector('a[href*="meet.google.com"]') ||
-                     mockElement.parentElement?.querySelector('a[href*="meet.google.com"]');
+      const anchor =
+        mockElement.querySelector('a[href*="meet.google.com"]') ||
+        mockElement.parentElement?.querySelector('a[href*="meet.google.com"]');
 
       expect(anchor).not.toBeNull();
       expect(anchor.href).toBe('https://meet.google.com/parent-link');
@@ -302,9 +303,7 @@ describe('Calendar Event Extraction - Google Calendar', () => {
         summary: 'Zoom Meeting',
         start: { dateTime: '2025-12-18T14:00:00Z' },
         conferenceData: {
-          entryPoints: [
-            { uri: 'https://zoom.us/j/987654321' },
-          ],
+          entryPoints: [{ uri: 'https://zoom.us/j/987654321' }],
         },
       };
 
@@ -384,9 +383,7 @@ describe('Calendar Event Extraction - Google Calendar', () => {
         { id: 'event3', title: 'Meeting C', startTime: '2025-12-18T12:00:00Z' },
       ];
 
-      const uniqueEvents = Array.from(
-        new Map(events.map(e => [e.id, e])).values()
-      );
+      const uniqueEvents = Array.from(new Map(events.map(e => [e.id, e])).values());
 
       expect(uniqueEvents).toHaveLength(3);
       expect(uniqueEvents.map(e => e.id)).toEqual(['event1', 'event2', 'event3']);
@@ -524,4 +521,3 @@ describe('Calendar Event Extraction - Outlook Calendar', () => {
     });
   });
 });
-

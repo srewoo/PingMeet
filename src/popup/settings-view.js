@@ -47,6 +47,26 @@ export class SettingsView {
       cb.checked = workDays.includes(day);
     });
 
+    // Join reliability group. All default ON (hence `!== false`) — they make
+    // the core promise ("never miss a call") actually hold, so opting out
+    // should be deliberate rather than the default.
+    this.setChecked('contextualLeadTime', s.contextualLeadTime !== false);
+    this.setValue(
+      'travelBufferMinutes',
+      Number.isFinite(s.travelBufferMinutes) ? s.travelBufferMinutes : 5
+    );
+    this.setChecked('joinPreflight', s.joinPreflight !== false);
+    this.setChecked('verifyJoin', s.verifyJoin !== false);
+    this.setChecked('escalateWhenIdle', s.escalateWhenIdle !== false);
+
+    // Capture is the one setting that reads what people say, so it defaults OFF
+    // and requires an explicit true — note `=== true`, not `!== false`.
+    this.setChecked('captureCaptions', s.captureCaptions === true);
+    this.setValue(
+      'dataRetentionDays',
+      String(Number.isFinite(s.dataRetentionDays) ? s.dataRetentionDays : 30)
+    );
+
     // VIP organizers — newline-separated for easy editing
     const vipList = Array.isArray(s.vipOrganizers) ? s.vipOrganizers : [];
     this.setValue('vipOrganizers', vipList.join('\n'));
@@ -109,6 +129,18 @@ export class SettingsView {
 
       smartReminderOffset: this.getChecked('smartReminderOffset'),
       respectWorkingHours: this.getChecked('respectWorkingHours'),
+
+      // Join reliability
+      contextualLeadTime: this.getChecked('contextualLeadTime'),
+      travelBufferMinutes: this.parseBoundedInt(this.getValue('travelBufferMinutes'), 5, 0, 60),
+      joinPreflight: this.getChecked('joinPreflight'),
+      verifyJoin: this.getChecked('verifyJoin'),
+      escalateWhenIdle: this.getChecked('escalateWhenIdle'),
+      captureCaptions: this.getChecked('captureCaptions'),
+      // Only the offered windows are accepted; a hand-edited value falls back to
+      // 30 rather than silently disabling retention.
+      dataRetentionDays: this.parseRetentionDays(this.getValue('dataRetentionDays')),
+
       workStartHour,
       workEndHour,
       workDays: workDays.length ? workDays : [1, 2, 3, 4, 5],
@@ -158,6 +190,24 @@ export class SettingsView {
   getChecked(id) {
     const el = document.getElementById(id);
     return el ? !!el.checked : false;
+  }
+  /**
+   * Parse an integer, clamping to [min, max] and falling back when unparseable.
+   * Keeps a typo in a numeric field from writing nonsense into settings.
+   */
+  parseBoundedInt(raw, fallback, min, max) {
+    const n = parseInt(raw, 10);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  }
+  /**
+   * Accept only one of the offered retention windows. 0 ("never") is valid and
+   * must survive, so this cannot use a simple truthiness check.
+   */
+  parseRetentionDays(raw) {
+    const allowed = [7, 30, 90, 0];
+    const n = parseInt(raw, 10);
+    return allowed.includes(n) ? n : 30;
   }
   parseHour(raw, fallback) {
     const n = parseInt(raw, 10);

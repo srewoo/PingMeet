@@ -8,16 +8,16 @@ import { jest } from '@jest/globals';
 global.chrome = {
   alarms: {
     create: jest.fn(),
-    clear: jest.fn((name) => Promise.resolve(true)),
-    get: jest.fn()
+    clear: jest.fn(name => Promise.resolve(true)),
+    get: jest.fn(),
   },
   storage: {
     local: {
-      get: jest.fn((keys) => Promise.resolve({})),
+      get: jest.fn(keys => Promise.resolve({})),
       set: jest.fn(() => Promise.resolve()),
-      remove: jest.fn(() => Promise.resolve())
-    }
-  }
+      remove: jest.fn(() => Promise.resolve()),
+    },
+  },
 };
 
 describe('Alarm Cleanup', () => {
@@ -27,20 +27,20 @@ describe('Alarm Cleanup', () => {
       id: 'event1',
       title: 'Team Standup',
       startTime: '2024-01-15T10:00:00Z',
-      source: 'google-api'
+      source: 'google-api',
     },
     {
       id: 'event2',
       title: 'Client Meeting',
       startTime: '2024-01-15T14:00:00Z',
-      source: 'google-api'
+      source: 'google-api',
     },
     {
       id: 'event3',
       title: 'Code Review',
       startTime: '2024-01-15T16:00:00Z',
-      source: 'google-api'
-    }
+      source: 'google-api',
+    },
   ];
 
   const mockNewEvents = [
@@ -48,14 +48,14 @@ describe('Alarm Cleanup', () => {
       id: 'event1',
       title: 'Team Standup',
       startTime: '2024-01-15T10:00:00Z',
-      source: 'google-api'
+      source: 'google-api',
     },
     {
       id: 'event3',
       title: 'Code Review',
       startTime: '2024-01-15T16:00:00Z',
-      source: 'google-api'
-    }
+      source: 'google-api',
+    },
   ];
 
   beforeEach(() => {
@@ -63,7 +63,7 @@ describe('Alarm Cleanup', () => {
 
     // Create a mock service with the methods we need
     service = {
-      generateAlarmName: (event) => {
+      generateAlarmName: event => {
         if (!event.startTime) return null;
         const startTime = new Date(event.startTime);
         const roundedTime = Math.floor(startTime.getTime() / 60000) * 60000;
@@ -109,7 +109,7 @@ describe('Alarm Cleanup', () => {
         }
 
         return { removedCount: removedEvents.length, canceledCount };
-      }
+      },
     };
   });
 
@@ -117,7 +117,7 @@ describe('Alarm Cleanup', () => {
     it('should generate consistent alarm names', () => {
       const event = {
         title: 'Team Standup',
-        startTime: '2024-01-15T10:00:00Z'
+        startTime: '2024-01-15T10:00:00Z',
       };
 
       const alarmName1 = service.generateAlarmName(event);
@@ -159,9 +159,7 @@ describe('Alarm Cleanup', () => {
       await service.cleanupRemovedEventAlarms(mockOldEvents, mockNewEvents);
 
       expect(chrome.alarms.clear).toHaveBeenCalledTimes(1);
-      expect(chrome.alarms.clear).toHaveBeenCalledWith(
-        expect.stringContaining('client-meeting')
-      );
+      expect(chrome.alarms.clear).toHaveBeenCalledWith(expect.stringContaining('client-meeting'));
     });
 
     it('should remove stored event data', async () => {
@@ -195,12 +193,10 @@ describe('Alarm Cleanup', () => {
     it('should handle events with same title but different times', async () => {
       const oldEvents = [
         { title: 'Standup', startTime: '2024-01-15T10:00:00Z' },
-        { title: 'Standup', startTime: '2024-01-15T14:00:00Z' }
+        { title: 'Standup', startTime: '2024-01-15T14:00:00Z' },
       ];
 
-      const newEvents = [
-        { title: 'Standup', startTime: '2024-01-15T10:00:00Z' }
-      ];
+      const newEvents = [{ title: 'Standup', startTime: '2024-01-15T10:00:00Z' }];
 
       const result = await service.cleanupRemovedEventAlarms(oldEvents, newEvents);
 
@@ -220,20 +216,18 @@ describe('Alarm Cleanup', () => {
       const result = await service.cleanupRemovedEventAlarms(scheduled, afterDeletion);
 
       expect(result.removedCount).toBe(1);
-      expect(chrome.alarms.clear).toHaveBeenCalledWith(
-        expect.stringContaining('client-meeting')
-      );
+      expect(chrome.alarms.clear).toHaveBeenCalledWith(expect.stringContaining('client-meeting'));
     });
 
     it('should handle meeting time change (appears as delete + add)', async () => {
       const oldMeeting = {
         title: 'Team Sync',
-        startTime: '2024-01-15T10:00:00Z'
+        startTime: '2024-01-15T10:00:00Z',
       };
 
       const newMeeting = {
         title: 'Team Sync',
-        startTime: '2024-01-15T11:00:00Z' // Changed time
+        startTime: '2024-01-15T11:00:00Z', // Changed time
       };
 
       const result = await service.cleanupRemovedEventAlarms([oldMeeting], [newMeeting]);

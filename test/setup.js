@@ -65,13 +65,15 @@ global.chrome = {
   },
   windows: {
     create: jest.fn(() => Promise.resolve({ id: 1 })),
-    getCurrent: jest.fn(() => Promise.resolve({
-      id: 1,
-      left: 100,
-      top: 100,
-      width: 1920,
-      height: 1080,
-    })),
+    getCurrent: jest.fn(() =>
+      Promise.resolve({
+        id: 1,
+        left: 100,
+        top: 100,
+        width: 1920,
+        height: 1080,
+      })
+    ),
   },
   offscreen: {
     createDocument: jest.fn(() => Promise.resolve()),
@@ -117,4 +119,3 @@ global.setTimeout = jest.fn((fn, delay) => {
 });
 
 global.clearTimeout = jest.fn();
-

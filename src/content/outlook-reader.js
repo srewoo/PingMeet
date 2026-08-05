@@ -1,4 +1,9 @@
-import { logger } from '../utils/logger.js';
+/* global logger */
+// NOTE: no ESM import here. MV3 classic content scripts cannot use
+// `import`, and this repo has no bundler — a top-level import threw
+// "Cannot use import statement outside a module" and stopped this whole
+// file from executing. `logger` is provided as a global by
+// content-logger.js, listed before this file in manifest content_scripts.
 /**
  * Content Script - Reads calendar events from Outlook Calendar DOM
  * Runs on outlook.office.com and outlook.live.com

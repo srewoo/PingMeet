@@ -6,6 +6,15 @@
     <title>PingMeet Audio</title>
   </head>
   <body>
-    <script src="offscreen.js"></script>
+    <!--
+      type="module" is REQUIRED: offscreen.js has a top-level `import`, and
+      loading it as a classic script threw
+        "Uncaught SyntaxError: Cannot use import statement outside a module"
+      before the file's message listener was ever registered. The offscreen
+      document therefore had no receiver, and every sound/voice reminder failed
+      with "Could not establish connection. Receiving end does not exist."
+      An offscreen document is a real document, so modules work here.
+    -->
+    <script type="module" src="offscreen.js"></script>
   </body>
 </html>

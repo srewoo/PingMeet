@@ -13,12 +13,12 @@ describe('StorageManager', () => {
     global.chrome = {
       storage: {
         sync: {
-          get: jest.fn((keys) => Promise.resolve({})),
+          get: jest.fn(keys => Promise.resolve({})),
           set: jest.fn(() => Promise.resolve()),
           clear: jest.fn(() => Promise.resolve()),
         },
         local: {
-          get: jest.fn((keys) => Promise.resolve({})),
+          get: jest.fn(keys => Promise.resolve({})),
           set: jest.fn(() => Promise.resolve()),
           remove: jest.fn(() => Promise.resolve()),
           clear: jest.fn(() => Promise.resolve()),
@@ -29,7 +29,7 @@ describe('StorageManager', () => {
 
   test('should return default settings when none are stored', async () => {
     const settings = await StorageManager.getSettings();
-    
+
     expect(settings).toEqual(DEFAULT_SETTINGS);
   });
 
@@ -69,9 +69,7 @@ describe('StorageManager', () => {
 
     await StorageManager.saveEvents(events);
 
-    expect(chrome.storage.local.set).toHaveBeenCalledWith(
-      expect.objectContaining({ events })
-    );
+    expect(chrome.storage.local.set).toHaveBeenCalledWith(expect.objectContaining({ events }));
   });
 
   test('should save event with alarm prefix', async () => {
@@ -103,4 +101,3 @@ describe('StorageManager', () => {
     expect(chrome.storage.sync.clear).toHaveBeenCalled();
   });
 });
-

@@ -25,11 +25,13 @@ describe('Alarm Scheduler', () => {
           remove: jest.fn(() => Promise.resolve()),
         },
         sync: {
-          get: jest.fn(() => Promise.resolve({
-            settings: {
-              reminderMinutes: 2,
-            }
-          })),
+          get: jest.fn(() =>
+            Promise.resolve({
+              settings: {
+                reminderMinutes: 2,
+              },
+            })
+          ),
         },
       },
     };
@@ -109,7 +111,7 @@ describe('Alarm Scheduler', () => {
   test('should handle timezone changes correctly', () => {
     const eventTimeString = '2024-01-15T14:30:00-08:00'; // PST
     const eventTime = new Date(eventTimeString);
-    
+
     // Should parse as UTC equivalent
     expect(eventTime.toISOString()).toBeTruthy();
     expect(eventTime.getTime()).toBeGreaterThan(0);
@@ -139,9 +141,8 @@ describe('Alarm Scheduler', () => {
     const callArgs = chrome.alarms.create.mock.calls[0][1];
     const expectedTime = snoozeTime;
     const actualTime = callArgs.when;
-    
+
     // Allow 100ms tolerance
     expect(Math.abs(actualTime - expectedTime)).toBeLessThan(100);
   });
 });
-

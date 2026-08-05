@@ -3,6 +3,7 @@
  */
 
 import { logger } from '../utils/logger.js';
+import { StorageManager } from './storage.js';
 
 export class DurationTracker {
   static STORAGE_KEY = 'meeting_durations';
@@ -31,16 +32,34 @@ export class DurationTracker {
       const durations = await this.getAllDurations();
       durations.push(record);
 
-      // Keep only last 30 days
-      const thirtyDaysAgo = new Date();
-      thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-
-      const filtered = durations.filter(d => new Date(d.startTime) >= thirtyDaysAgo);
+      // Prune on write using the configured retention window. Note this is only
+      // a convenience: the write-triggered prune was the ONLY cleanup this store
+      // had, which meant a user who stopped having meetings kept their history
+      // forever. retention.js now sweeps it on a schedule regardless.
+      const cutoff = await this.retentionCutoff();
+      const filtered = durations.filter(d => new Date(d.startTime).getTime() >= cutoff);
 
       await chrome.storage.local.set({ [this.STORAGE_KEY]: filtered });
       logger.debug(`Recorded ${duration.toFixed(1)} minutes for "${event.title}"`);
     } catch (error) {
       logger.error('Error recording meeting duration', error);
+    }
+  }
+
+  /**
+   * Cutoff timestamp from the user's retention setting. Returns -Infinity when
+   * retention is set to "never", so nothing is dropped.
+   * @returns {Promise<number>}
+   */
+  static async retentionCutoff() {
+    try {
+      const settings = await StorageManager.getSettings();
+      const days = Number(settings?.dataRetentionDays);
+      if (days === 0) return -Infinity;
+      const effective = Number.isFinite(days) && days > 0 ? days : 30;
+      return Date.now() - effective * 24 * 60 * 60 * 1000;
+    } catch {
+      return Date.now() - 30 * 24 * 60 * 60 * 1000;
     }
   }
 

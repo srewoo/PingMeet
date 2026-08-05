@@ -25,21 +25,23 @@ describe('NotificationManager', () => {
         }),
       },
       windows: {
-        create: jest.fn((options) => Promise.resolve({ id: 1 })),
-        getCurrent: jest.fn(() => Promise.resolve({
-          id: 1,
-          left: 100,
-          top: 100,
-          width: 1920,
-          height: 1080,
-        })),
+        create: jest.fn(options => Promise.resolve({ id: 1 })),
+        getCurrent: jest.fn(() =>
+          Promise.resolve({
+            id: 1,
+            left: 100,
+            top: 100,
+            width: 1920,
+            height: 1080,
+          })
+        ),
       },
       action: {
         setBadgeText: jest.fn(() => Promise.resolve()),
         setBadgeBackgroundColor: jest.fn(() => Promise.resolve()),
       },
       runtime: {
-        getURL: jest.fn((path) => `chrome-extension://test/${path}`),
+        getURL: jest.fn(path => `chrome-extension://test/${path}`),
         getContexts: jest.fn(() => Promise.resolve([])),
         sendMessage: jest.fn(() => Promise.resolve()),
       },
@@ -51,14 +53,16 @@ describe('NotificationManager', () => {
       },
       storage: {
         sync: {
-          get: jest.fn(() => Promise.resolve({
-            settings: {
-              reminderMinutes: 2,
-              playSound: true,
-              showPopup: true,
-              autoOpen: false,
-            }
-          })),
+          get: jest.fn(() =>
+            Promise.resolve({
+              settings: {
+                reminderMinutes: 2,
+                playSound: true,
+                showPopup: true,
+                autoOpen: false,
+              },
+            })
+          ),
         },
       },
     };
@@ -122,4 +126,3 @@ describe('NotificationManager', () => {
     expect(chrome.windows.create).toHaveBeenCalled();
   });
 });
-

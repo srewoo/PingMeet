@@ -158,7 +158,7 @@
       </a>
 
       <h1>Privacy Policy</h1>
-      <p class="last-updated">Last updated: December 2024</p>
+      <p class="last-updated">Last updated: August 2026</p>
 
       <div class="highlight">
         <strong>Your privacy matters.</strong> PingMeet is designed with privacy-first principles.
@@ -198,10 +198,26 @@
           </tr>
           <tr>
             <td>AI API Keys</td>
-            <td>Generate meeting insights</td>
+            <td>Generate meeting insights &amp; action items</td>
             <td>
               <span class="badge local">Local Only</span>
               <span class="badge optional">Optional</span>
+            </td>
+          </tr>
+          <tr>
+            <td>Meeting Captions</td>
+            <td>Extract action items after a call</td>
+            <td>
+              <span class="badge local">Local, then deleted</span>
+              <span class="badge optional">Opt-in</span>
+            </td>
+          </tr>
+          <tr>
+            <td>Action Items &amp; Recaps</td>
+            <td>Show what you agreed to in past meetings</td>
+            <td>
+              <span class="badge local">Local Only</span>
+              <span class="badge optional">Opt-in</span>
             </td>
           </tr>
         </tbody>
@@ -215,11 +231,33 @@
         <li>Reminder preferences</li>
         <li>Meeting duration statistics</li>
         <li>AI provider configuration (if enabled)</li>
+        <li>Action items and recaps from meetings you chose to capture (if enabled)</li>
       </ul>
       <p>
         <strong>We do not have servers that store your data.</strong> When you uninstall the
         extension, all data is automatically deleted.
       </p>
+
+      <h3>Automatic deletion</h3>
+      <ul>
+        <li>
+          <strong>Caption transcripts are deleted as soon as action items are generated.</strong>
+          If the browser closes mid-call, any leftover transcript is deleted within 6 hours. This
+          happens regardless of your retention setting — raw conversation text is never kept
+          long-term.
+        </li>
+        <li>
+          Action items, recaps, duration history and cached events are deleted after
+          <strong>30 days by default</strong>. You can change this to 7, 30 or 90 days, or to
+          &ldquo;never&rdquo;, in Settings.
+        </li>
+        <li>
+          <strong>Delete all meeting data now</strong> in Settings removes all of the above
+          immediately, stops any capture in progress, and revokes standing capture consent. Your
+          calendar connection and preferences are kept, so you don't have to set the extension up
+          again.
+        </li>
+      </ul>
 
       <h2>Third-Party Services</h2>
       <p>
@@ -230,10 +268,17 @@
         <li><strong>Google Calendar API</strong> - To fetch your Google Calendar events</li>
         <li><strong>Microsoft Graph API</strong> - To fetch your Outlook Calendar events</li>
         <li>
-          <strong>AI Providers (Optional)</strong> - OpenAI, Anthropic, or Google AI for meeting
-          insights. Only used if you configure an API key.
+          <strong>AI Providers (Optional)</strong> - OpenAI, Anthropic, Google AI, or a custom
+          endpoint you specify. Only used if you configure an API key. Used for two separate
+          features: meeting insights (titles and times only) and action items (which send caption
+          text &mdash; see below).
         </li>
       </ul>
+      <p>
+        Your API key goes directly from your browser to the provider you chose. It never passes
+        through us, because there is no &ldquo;us&rdquo; in the request path &mdash; no PingMeet
+        server is involved.
+      </p>
 
       <h2>What We DON'T Do</h2>
       <ul>
@@ -242,6 +287,11 @@
         <li>We don't track your browsing activity</li>
         <li>We don't show advertisements</li>
         <li>We don't collect analytics or telemetry</li>
+        <li>
+          We don't access your microphone, camera or audio, and we don't record meetings &mdash; the
+          action items feature reads only the captions already shown on screen
+        </li>
+        <li>We don't keep caption text after action items have been generated</li>
       </ul>
 
       <h2>AI Insights (Optional Feature)</h2>
@@ -252,6 +302,79 @@
         <li>This feature is completely optional and disabled by default</li>
         <li>You can remove your API key at any time to disable this feature</li>
       </ul>
+
+      <h2>Meeting Action Items (Optional Feature)</h2>
+      <div class="highlight">
+        <strong>This is the only feature that touches what people actually said.</strong> It is off
+        by default, and turning it on is not enough on its own &mdash; each meeting must also be
+        approved before anything is read.
+      </div>
+      <p>
+        When enabled and approved, PingMeet reads the
+        <strong>captions the meeting itself is already displaying</strong> on Google Meet, Zoom
+        (web) or Microsoft Teams (web), and uses them to extract action items when the call ends.
+      </p>
+
+      <h3>What this feature does</h3>
+      <ul>
+        <li>
+          It reads caption text that is already on screen. It does
+          <strong>not</strong> access your microphone, camera, or audio, and it does not record the
+          meeting. If captions are off, there is nothing to read and nothing is captured.
+        </li>
+        <li>
+          Captions are held in local browser storage only while the call is running, and are
+          <strong>deleted as soon as the action items are generated</strong>.
+        </li>
+        <li>
+          To produce the action items, the caption text
+          <strong>is sent to the AI provider you configured</strong>, using your own API key. This
+          is conversation content, not just meeting titles &mdash; please make sure that is
+          acceptable for your meetings and consistent with your employer's policy. That provider's
+          own privacy policy and data retention terms then apply to that text.
+        </li>
+        <li>
+          Only the resulting action items, decisions and short summary are kept afterwards, subject
+          to the retention window above.
+        </li>
+      </ul>
+
+      <h3>Your controls</h3>
+      <ul>
+        <li>The feature is disabled by default and requires an AI API key to work at all.</li>
+        <li>
+          Each meeting asks for approval first. You can decline with <em>Not now</em>, or opt into
+          <em>capture every meeting</em> if you prefer not to be asked.
+        </li>
+        <li>
+          <strong>You can switch back to being asked at any time</strong> &mdash; see &ldquo;Ask
+          before capturing&rdquo; in Settings. Withdrawing that blanket permission also stops any
+          call that was being captured under it, while leaving meetings you approved individually
+          running.
+        </li>
+        <li>
+          While capture is active, a visible indicator appears in the meeting tab, with a
+          <strong>Stop</strong> button. Stopping revokes approval for that meeting.
+        </li>
+        <li>
+          Turning the setting off, or using <em>Delete all meeting data now</em>, stops any capture
+          already in progress.
+        </li>
+      </ul>
+
+      <h3>Other people in the meeting</h3>
+      <p>
+        Other participants are not notified by PingMeet that you are extracting action items.
+        Recording and note-taking rules differ by jurisdiction, employer, and platform. You are
+        responsible for having whatever consent or disclosure your situation requires.
+      </p>
+
+      <h3>What is not supported</h3>
+      <p>
+        The <strong>desktop apps</strong> for Zoom and Teams cannot be captured &mdash; a browser
+        extension has no visibility into them, and no extension can provide this. Only meetings you
+        join in the browser are eligible.
+      </p>
 
       <h2>Permissions Explained</h2>
       <table class="data-table">
@@ -290,6 +413,24 @@
             <td><code>downloads</code></td>
             <td>Export weekly meeting reports</td>
           </tr>
+          <tr>
+            <td><code>idle</code></td>
+            <td>
+              Detect a locked or idle screen, so a reminder can be made louder when you are least
+              likely to see it. Reports only <em>active / idle / locked</em> &mdash; never what you
+              are doing.
+            </td>
+          </tr>
+          <tr>
+            <td>
+              Site access to <code>meet.google.com</code>, <code>zoom.us</code>,
+              <code>teams.microsoft.com</code>
+            </td>
+            <td>
+              Read on-screen captions for action items, and detect that you actually joined. Used
+              only for meetings you approved; nothing is read otherwise.
+            </td>
+          </tr>
         </tbody>
       </table>
 
@@ -297,8 +438,20 @@
       <p>You have full control over your data:</p>
       <ul>
         <li><strong>Access:</strong> All your data is visible in the extension</li>
-        <li><strong>Delete:</strong> Disconnect calendars or uninstall to remove all data</li>
-        <li><strong>Portability:</strong> Export your meeting reports anytime</li>
+        <li>
+          <strong>Delete:</strong> Use <em>Delete all meeting data now</em> in Settings for an
+          immediate purge, set a retention window of 7/30/90 days, or uninstall to remove
+          everything. Transcripts also have their own <em>Delete all stored transcripts now</em>
+          button.
+        </li>
+        <li>
+          <strong>Withdraw consent:</strong> Turn off caption capture at any time, or press
+          <em>Stop</em> on the indicator inside the meeting
+        </li>
+        <li>
+          <strong>Portability:</strong> Export your meeting reports anytime, and copy any recap's
+          action items as Markdown
+        </li>
       </ul>
 
       <h2>Changes to This Policy</h2>

@@ -14,6 +14,93 @@ export const MESSAGE_TYPES = {
 // Alarm name prefixes
 export const ALARM_NAMES = {
   MEETING_PREFIX: 'meeting_',
+  // Fires ~30s before start to validate the join link and active account.
+  PREFLIGHT_PREFIX: 'preflight_',
+  // Fires shortly after a reminder to check the user actually joined.
+  JOINCHECK_PREFIX: 'joincheck_',
+  // Backstop: fires after a captured meeting's scheduled end so an abandoned
+  // tab still produces a recap. Tab-close is the primary trigger, but a tab the
+  // user never closes would otherwise never generate one.
+  RECAP_DUE_PREFIX: 'recapdue_',
+  // Grace timer armed when a capturing tab navigates away. Cancelled if capture
+  // resumes for the same meeting, so using the meeting tab to look something up
+  // and coming back does not end capture.
+  RECAP_GRACE_PREFIX: 'recapgrace_',
+};
+
+/**
+ * How long to wait after a capturing tab navigates away before deciding the
+ * meeting is really over.
+ *
+ * Navigate-away used to recap immediately. That broke the common "use the
+ * meeting tab to look something up, then go back" flow: the partial transcript
+ * was recapped and deleted, capture restarted empty, and the second recap
+ * replaced the first — leaving only the second half of the call.
+ */
+export const RECAP_GRACE_MINUTES = 2;
+
+/**
+ * Tab URL patterns for meeting surfaces we can capture captions from.
+ *
+ * Single source of truth — this list was duplicated across
+ * broadcastCaptureStart, assessCapturability and the purge path, which is
+ * exactly how one copy quietly drifts out of step with the manifest.
+ */
+export const MEETING_TAB_PATTERNS = [
+  'https://meet.google.com/*',
+  'https://*.zoom.us/*',
+  'https://*.zoom.com/*',
+  'https://teams.microsoft.com/*',
+  'https://teams.live.com/*',
+];
+
+/**
+ * How long after a meeting's scheduled end to run the recap backstop. Long
+ * enough that a call running over doesn't get cut short mid-conversation.
+ */
+export const RECAP_BACKSTOP_GRACE_MINUTES = 10;
+
+/**
+ * Cap for an ad-hoc meeting with no calendar entry, where there is no scheduled
+ * end time to work from.
+ */
+export const RECAP_BACKSTOP_MAX_HOURS = 3;
+
+/**
+ * Periodic-work cadences, in minutes.
+ *
+ * Previously CALENDAR_API_SYNC and DOM_SYNC_TRIGGER both ran every 2 minutes
+ * and CONNECTIVITY_CHECK every minute, which kept the MV3 service worker
+ * permanently resident. Google sync is now incremental (see sync-window.js), so
+ * a delta every 15 minutes gives the same freshness at ~1/7th the requests.
+ *
+ * BADGE_TICK stays at 1 minute because the countdown badge is only useful at
+ * minute granularity — but it performs no network I/O, only local arithmetic.
+ */
+export const SYNC = {
+  API_SYNC_MINUTES: 15,
+  DOM_SYNC_MINUTES: 5,
+  TOKEN_CHECK_MINUTES: 20,
+  CONNECTIVITY_MINUTES: 5,
+  BADGE_TICK_MINUTES: 1,
+  // Once a day is the right cadence for retention: the window is measured in
+  // days, so sweeping more often is pure overhead.
+  RETENTION_SWEEP_MINUTES: 24 * 60,
+};
+
+/**
+ * How far ahead reminders may be scheduled. Must not exceed
+ * CalendarAPI.FETCH_HORIZON_MS, or an event could become reminder-eligible
+ * before it is ever fetched.
+ */
+export const ALARM_HORIZON_HOURS = 36;
+
+/** Join reliability timings. */
+export const JOIN_CHECK = {
+  // How long before start to run the link/account pre-flight.
+  PREFLIGHT_LEAD_SECONDS: 30,
+  // How long after a reminder to check whether a meeting tab actually opened.
+  VERIFY_DELAY_SECONDS: 90,
 };
 
 // Storage keys
@@ -49,6 +136,60 @@ export const DEFAULT_SETTINGS = {
   vipOrganizers: [], // Array of email addresses or domains. Meetings organized
   // by these get a 5-minute reminder regardless of other
   // settings (overrides smartReminderOffset/DND for popup).
+
+  // ---- Join reliability ----
+
+  // Pre-flight the join link ~30s before start: confirm it resolves and warn if
+  // the wrong Google account is active. The classic failure is joining as the
+  // wrong profile and being stuck in a "request to join" queue.
+  joinPreflight: true,
+
+  // If a reminder fired and no meeting tab opened within JOIN_CHECK
+  // .VERIFY_DELAY_SECONDS, re-alert. This closes the loop on the product's
+  // actual promise — a reminder you dismissed and then forgot is a missed
+  // meeting, and today nothing notices.
+  verifyJoin: true,
+
+  // ---- Smart lead time ----
+
+  // Derive the reminder offset from meeting context rather than a flat number:
+  // back-to-back meetings need less warning, meetings with a physical location
+  // need travel time, and a call where you're presenting needs setup time.
+  contextualLeadTime: true,
+  // Extra minutes granted when the meeting has a physical (non-URL) location.
+  travelBufferMinutes: 5,
+
+  // ---- Meeting recap / action items ----
+
+  // Read the meeting's own live captions to extract action items after the call.
+  //
+  // Default FALSE and it stays false until the user turns it on. This is the
+  // only setting in PingMeet that touches what people actually said, so it is
+  // opt-in, and separately requires per-meeting approval unless the user grants
+  // standing consent. Requires a BYO API key — see llm-client.js.
+  captureCaptions: false,
+
+  // ---- Data retention ----
+
+  // Auto-delete all meeting data older than this many days: recaps, action
+  // items, duration history, cached events, stored event payloads, and stale
+  // consent grants. 0 means "keep until I delete it myself".
+  //
+  // Single source of truth — see retention.js. Retention used to be two
+  // competing hardcoded numbers (recaps at 14 days, durations at 30) with
+  // several stores having no rule at all.
+  //
+  // Transcripts are NOT governed by this: they are deleted as soon as the recap
+  // is generated, with a 6-hour crash-recovery sweep, regardless of this value.
+  dataRetentionDays: 30,
+
+  // ---- Idle / lock awareness ----
+
+  // Escalate (louder, repeated) when the screen is locked or the user has been
+  // idle — they are least likely to see a passive notification then.
+  escalateWhenIdle: true,
+  // Seconds of inactivity before chrome.idle reports "idle".
+  idleThresholdSeconds: 60,
 };
 
 // Meeting link patterns

@@ -309,10 +309,7 @@ describe('ConflictDetector', () => {
       const conflicts = [
         {
           type: 'overlap',
-          events: [
-            { title: 'Meeting 1' },
-            { title: 'Meeting 2' },
-          ],
+          events: [{ title: 'Meeting 1' }, { title: 'Meeting 2' }],
           severity: 'high',
         },
       ];

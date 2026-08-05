@@ -131,26 +131,60 @@ export class TimezoneHandler {
   }
 
   /**
-   * Get timezone offset in hours
-   * @param {string} timezone - IANA timezone identifier
-   * @returns {number} Offset in hours
+   * Get a zone's UTC offset in hours (east of UTC is positive, so IST is +5.5).
+   *
+   * The previous implementation formatted the hour alone and fed it back to the
+   * Date constructor:
+   *
+   *     new Date(formatter.format(now))   // e.g. new Date("13")
+   *
+   * V8 parses "0".."12" as a year or month but rejects "13".."24" outright, so
+   * this returned NaN from 1pm onwards and a meaningless number before it. It
+   * also silently ignored the date, which is what actually determines whether a
+   * zone is on DST.
+   *
+   * Formatting every field and reassembling the instant is the reliable way: it
+   * needs no DST table and no assumptions about whole-hour offsets.
+   *
+   * @param {string} [timezone] - IANA timezone identifier; defaults to local
+   * @returns {number} Offset in hours, e.g. -8, 5.5, 5.75
    */
   static getTimezoneOffset(timezone) {
     try {
       const now = new Date();
-      const localOffset = now.getTimezoneOffset() / 60;
+      if (!timezone) return -now.getTimezoneOffset() / 60;
 
-      const formatter = new Intl.DateTimeFormat('en-US', {
+      const parts = new Intl.DateTimeFormat('en-US', {
         timeZone: timezone,
-        hour: 'numeric',
         hour12: false,
-      });
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }).formatToParts(now);
 
-      const tzDate = new Date(formatter.format(now));
-      const tzOffset = tzDate.getHours() - now.getHours();
+      const field = {};
+      for (const { type, value } of parts) field[type] = value;
 
-      return tzOffset - localOffset;
-    } catch (error) {
+      // With hour12:false some environments render midnight as "24".
+      const hour = Number(field.hour) % 24;
+
+      const asUTC = Date.UTC(
+        Number(field.year),
+        Number(field.month) - 1,
+        Number(field.day),
+        hour,
+        Number(field.minute),
+        Number(field.second)
+      );
+
+      // formatToParts has second granularity, so compare against a truncated now
+      // or the result picks up a sub-second error.
+      const nowSeconds = Math.floor(now.getTime() / 1000) * 1000;
+      return (asUTC - nowSeconds) / 3_600_000;
+    } catch {
       return 0;
     }
   }
@@ -246,7 +280,7 @@ export class TimezoneHandler {
       }).formatToParts(date);
       const name = parts.find(p => p.type === 'timeZoneName')?.value || '';
       // Intl may yield long forms like "GMT+5:30"; keep it compact.
-      return (name.slice(0, 5) || 'UTC');
+      return name.slice(0, 5) || 'UTC';
     } catch (error) {
       return 'UTC';
     }
@@ -260,9 +294,7 @@ export class TimezoneHandler {
   static formatTimezone(timezone) {
     if (!timezone) return 'Local Time';
     const abbr = this.getTimezoneAbbreviation(new Date(), timezone);
-    const label = timezone.includes('/')
-      ? timezone.split('/').pop().replace(/_/g, ' ')
-      : timezone;
+    const label = timezone.includes('/') ? timezone.split('/').pop().replace(/_/g, ' ') : timezone;
     return `${label} (${abbr})`;
   }
 

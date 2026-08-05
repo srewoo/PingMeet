@@ -10,7 +10,7 @@ describe('DailySummary', () => {
   beforeEach(() => {
     // Reset Date mock
     jest.restoreAllMocks();
-    
+
     // Mock Chrome APIs
     global.chrome = {
       runtime: {
@@ -26,7 +26,9 @@ describe('DailySummary', () => {
       },
       windows: {
         create: jest.fn(() => Promise.resolve({ id: 123 })),
-        getCurrent: jest.fn(() => Promise.resolve({ top: 100, left: 100, width: 800, height: 600 })),
+        getCurrent: jest.fn(() =>
+          Promise.resolve({ top: 100, left: 100, width: 800, height: 600 })
+        ),
       },
       storage: {
         local: {
@@ -63,7 +65,7 @@ describe('DailySummary', () => {
       // Create a fixed date at 11 AM
       const mockNow = new Date('2025-12-18T11:00:00');
       const RealDate = Date;
-      
+
       global.Date = class extends RealDate {
         constructor(...args) {
           if (args.length === 0) {
@@ -72,7 +74,7 @@ describe('DailySummary', () => {
             super(...args);
           }
         }
-        
+
         static now() {
           return mockNow.getTime();
         }
@@ -85,7 +87,7 @@ describe('DailySummary', () => {
 
       expect(scheduledTime.getHours()).toBe(10);
       expect(scheduledTime.getDate()).toBe(19); // Next day
-      
+
       global.Date = RealDate;
     });
 
@@ -112,9 +114,7 @@ describe('DailySummary', () => {
         },
       ];
 
-      global.chrome.storage.local.get = jest.fn(() =>
-        Promise.resolve({ events: mockEvents })
-      );
+      global.chrome.storage.local.get = jest.fn(() => Promise.resolve({ events: mockEvents }));
 
       await DailySummary.sendDailySummary();
 
@@ -136,9 +136,7 @@ describe('DailySummary', () => {
         },
       ];
 
-      global.chrome.storage.local.get = jest.fn(() =>
-        Promise.resolve({ events: mockEvents })
-      );
+      global.chrome.storage.local.get = jest.fn(() => Promise.resolve({ events: mockEvents }));
 
       await DailySummary.sendDailySummary();
 
@@ -151,9 +149,7 @@ describe('DailySummary', () => {
     });
 
     test('should send notification when no meetings', async () => {
-      global.chrome.storage.local.get = jest.fn(() =>
-        Promise.resolve({ events: [] })
-      );
+      global.chrome.storage.local.get = jest.fn(() => Promise.resolve({ events: [] }));
 
       await DailySummary.sendDailySummary();
 
@@ -189,9 +185,7 @@ describe('DailySummary', () => {
         },
       ];
 
-      global.chrome.storage.local.get = jest.fn(() =>
-        Promise.resolve({ events: mockEvents })
-      );
+      global.chrome.storage.local.get = jest.fn(() => Promise.resolve({ events: mockEvents }));
 
       await DailySummary.sendDailySummary();
 
@@ -225,9 +219,7 @@ describe('DailySummary', () => {
         },
       ];
 
-      global.chrome.storage.local.get = jest.fn(() =>
-        Promise.resolve({ events: mockEvents })
-      );
+      global.chrome.storage.local.get = jest.fn(() => Promise.resolve({ events: mockEvents }));
 
       await DailySummary.sendDailySummary();
 

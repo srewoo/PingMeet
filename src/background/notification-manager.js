@@ -52,21 +52,41 @@ export class NotificationManager {
     const isVip = !!event._vip;
     const suppressLoud = inMeeting || (!isVip && (dndActive || outsideWorkHours));
 
+    // Idle / lock awareness. A passive OS notification is nearly useless when
+    // the screen is locked or the user has walked away — those are exactly the
+    // moments a meeting gets missed. Conversely, when the user is actively at
+    // the keyboard a quieter nudge is enough.
+    const presence = await this.getPresence(settings);
+    const escalate = settings.escalateWhenIdle !== false && presence.shouldEscalate && !inMeeting;
+    if (escalate) {
+      logger.debug(`Presence is "${presence.state}" — escalating reminder for "${event.title}"`);
+    }
+
     // 1. OS Notification (always — silent visual, respects OS DND if user has it)
-    await this.showOSNotification(event);
+    await this.showOSNotification(event, { escalate, presence });
 
     // 2. Popup Window (brings Chrome forward!)
-    if (settings.showPopup !== false && !suppressLoud) {
+    //    Escalation forces the popup even under DND: if the machine is locked
+    //    the popup is what will be waiting on screen when the user returns.
+    if (settings.showPopup !== false && (!suppressLoud || escalate)) {
       await this.showReminderWindow(event);
     }
 
     // 3. Sound
-    if (settings.playSound !== false && !suppressLoud) {
+    if (settings.playSound !== false && (!suppressLoud || escalate)) {
       await this.playSound();
+      // A single chime is easy to miss from another room. Repeat once for an
+      // escalated alert, but only once — this is a reminder, not an alarm clock.
+      if (escalate) {
+        await this.sleep(1200);
+        await this.playSound();
+      }
     }
 
-    // 4. Voice Reminder
-    if (settings.voiceReminder && !suppressLoud) {
+    // 4. Voice Reminder — the one surface that works when you're not looking at
+    //    the screen at all, so it's worth enabling on escalation even if the
+    //    user left it off for normal reminders.
+    if ((settings.voiceReminder || escalate) && (!suppressLoud || escalate)) {
       await this.speakReminder(event, settings);
     }
 
@@ -86,32 +106,96 @@ export class NotificationManager {
   }
 
   /**
+   * Determine whether the user is present at the machine.
+   *
+   * chrome.idle reports 'active' | 'idle' | 'locked'. Both 'idle' and 'locked'
+   * mean a passive notification is likely to go unseen, which is precisely when
+   * a meeting gets missed — so both warrant escalation.
+   *
+   * Degrades gracefully: if the idle API is unavailable (older Chrome, missing
+   * permission, test environment) we report 'unknown' and do NOT escalate,
+   * because escalating on no evidence would just be noise.
+   *
+   * @param {Object} settings
+   * @returns {Promise<{state: string, shouldEscalate: boolean}>}
+   */
+  static async getPresence(settings) {
+    try {
+      if (!chrome.idle?.queryState) {
+        return { state: 'unknown', shouldEscalate: false };
+      }
+      const threshold = Number.isFinite(settings?.idleThresholdSeconds)
+        ? Math.max(15, settings.idleThresholdSeconds) // chrome.idle requires >= 15
+        : 60;
+
+      const state = await new Promise(resolve => {
+        chrome.idle.queryState(threshold, resolve);
+      });
+
+      return {
+        state: state || 'unknown',
+        shouldEscalate: state === 'idle' || state === 'locked',
+      };
+    } catch (error) {
+      logger.debug('Could not query idle state', error?.message);
+      return { state: 'unknown', shouldEscalate: false };
+    }
+  }
+
+  /**
    * Show OS notification
    * @param {Object} event - Meeting event object
    * @returns {Promise<string>} Notification ID
    */
-  static async showOSNotification(event) {
+  static async showOSNotification(event, opts = {}) {
     const notificationId = `${NOTIFICATION_PREFIX}${event.id}`;
     const settings = await StorageManager.getSettings();
 
-    // Create dynamic title based on reminder time
-    const reminderMinutes = settings.reminderMinutes || 2;
-    let title = '⏰ Meeting starting ';
-    if (reminderMinutes === 1) {
-      title += 'in 1 minute!';
-    } else if (reminderMinutes < 60) {
-      title += `in ${reminderMinutes} minutes!`;
+    // A re-alert is a different message from a reminder: the meeting is already
+    // running and the user is not in it. Saying "starting in 2 minutes" then
+    // would be plainly wrong.
+    let title;
+    if (event._isRealert) {
+      const startedMinsAgo = Math.max(
+        0,
+        Math.round((Date.now() - new Date(event.startTime).getTime()) / 60000)
+      );
+      title =
+        startedMinsAgo <= 0
+          ? '🔴 Meeting started — you have not joined'
+          : `🔴 Started ${startedMinsAgo}m ago — you have not joined`;
     } else {
-      const hours = Math.floor(reminderMinutes / 60);
-      const mins = reminderMinutes % 60;
-      title += mins > 0 ? `in ${hours}h ${mins}m!` : `in ${hours} hour${hours > 1 ? 's' : ''}!`;
+      // Derive from the ACTUAL scheduled offset for this event where available,
+      // rather than the global setting — contextual lead time means they differ.
+      const minutesUntil = Math.max(
+        0,
+        Math.round((new Date(event.startTime).getTime() - Date.now()) / 60000)
+      );
+      const reminderMinutes = minutesUntil || settings.reminderMinutes || 2;
+      title = '⏰ Meeting starting ';
+      if (reminderMinutes === 1) {
+        title += 'in 1 minute!';
+      } else if (reminderMinutes < 60) {
+        title += `in ${reminderMinutes} minutes!`;
+      } else {
+        const hours = Math.floor(reminderMinutes / 60);
+        const mins = reminderMinutes % 60;
+        title += mins > 0 ? `in ${hours}h ${mins}m!` : `in ${hours} hour${hours > 1 ? 's' : ''}!`;
+      }
+    }
+
+    // When the screen is locked or the user is away, note it in the body so the
+    // notification they eventually see explains why it was so insistent.
+    const messageParts = [event.title || 'Untitled Meeting'];
+    if (opts.escalate && opts.presence?.state === 'locked') {
+      messageParts.push('(alerted loudly — your screen was locked)');
     }
 
     const notificationOptions = {
       type: 'basic',
       iconUrl: chrome.runtime.getURL('assets/icons/icon-128.png'),
       title: title,
-      message: event.title || 'Untitled Meeting',
+      message: messageParts.join('\n'),
       priority: 2,
       requireInteraction: true,
     };

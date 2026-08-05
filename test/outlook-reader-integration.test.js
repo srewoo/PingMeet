@@ -72,8 +72,7 @@ describe('OutlookReader Integration', () => {
   });
 
   test('should extract Teams meeting links', () => {
-    const html =
-      'Join meeting: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc123';
+    const html = 'Join meeting: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc123';
 
     const teamsPattern = /https?:\/\/teams\.microsoft\.com\/l\/meetup-join[^\s"<>]*/i;
     const match = html.match(teamsPattern);
@@ -294,4 +293,3 @@ describe('OutlookReader Integration', () => {
     });
   });
 });
-

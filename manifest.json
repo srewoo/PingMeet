@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "PingMeet",
-  "version": "1.7",
-  "description": "Never miss a meeting - Get notified minutes before your meetings start",
+  "name": "PingMeet - Meeting Reminders & Alerts",
+  "version": "1.8",
+  "description": "Never miss a call again. Get desktop reminders and notifications before your meetings start, right from your browser.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjWYlN57+uiaFMPNODrIL/c8mCiqEL9Trpy33UQlDNYaLpjEnkVGW6oKWgiY4Lg5FozEin5VqT+d2jEa0OqG6se7c4FCi+AZd5iVW0LdThyAeQjpYz/Yfwstoo9+ty03iep4GbbOENW0A9jyJecoAWBar8o0+t740mMFfo7UrKUkWZBEqL3a8fdCSdXc73rkFoNoZeWLoJbMTlR55mOvZNHY547KakQ//cx0VECx0yZhCf+HQWc8pUmJcnnAyivdmEquSiiSKYWq9rHB26WGAszqqMNSg4qi3x/dPBs75W5VrySNuqnd12/1czk8l18qQi1YIRetfC7cL8o/4a9CdnQIDAQAB",
   "permissions": [
     "notifications",
@@ -11,7 +11,8 @@
     "tabs",
     "offscreen",
     "downloads",
-    "identity"
+    "identity",
+    "idle"
   ],
   "oauth2": {
     "client_id": "77484681356-8bprf2ahur3466vp63a0uhaci8ie3h89.apps.googleusercontent.com",
@@ -29,7 +30,12 @@
     "https://oauth2.googleapis.com/*",
     "https://accounts.google.com/*",
     "https://graph.microsoft.com/*",
-    "https://login.microsoftonline.com/*"
+    "https://login.microsoftonline.com/*",
+    "https://meet.google.com/*",
+    "https://*.zoom.us/*",
+    "https://*.zoom.com/*",
+    "https://teams.microsoft.com/*",
+    "https://teams.live.com/*"
   ],
   "background": {
     "service_worker": "src/background/service-worker.js",
@@ -41,6 +47,7 @@
         "https://calendar.google.com/*"
       ],
       "js": [
+        "src/content/content-logger.js",
         "src/content/calendar-reader.js"
       ],
       "run_at": "document_idle",
@@ -52,7 +59,23 @@
         "https://outlook.live.com/*"
       ],
       "js": [
+        "src/content/content-logger.js",
         "src/content/outlook-reader.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://meet.google.com/*",
+        "https://*.zoom.us/*",
+        "https://*.zoom.com/*",
+        "https://teams.microsoft.com/*",
+        "https://teams.live.com/*"
+      ],
+      "js": [
+        "src/content/caption-adapters.js",
+        "src/content/caption-reader.js"
       ],
       "run_at": "document_idle",
       "all_frames": false

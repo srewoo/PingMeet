@@ -1,4 +1,9 @@
-import { logger } from '../utils/logger.js';
+/* global logger */
+// NOTE: no ESM import here. MV3 classic content scripts cannot use
+// `import`, and this repo has no bundler — a top-level import threw
+// "Cannot use import statement outside a module" and stopped this whole
+// file from executing. `logger` is provided as a global by
+// content-logger.js, listed before this file in manifest content_scripts.
 /**
  * Content Script - Reads calendar events from Google Calendar DOM
  * Runs on calendar.google.com pages
@@ -892,10 +897,20 @@ class CalendarReader {
         // Extract meeting link from multiple sources
         let meetingLink = item.hangoutLink || null;
         if (!meetingLink && item.conferenceData?.entryPoints) {
+          // Only ever take an entry point the browser can actually open.
+          // entryPoints[0] is frequently the PHONE entry (`tel:+1-555-...`) or a
+          // SIP address, and a `tel:` href in the popup silently does nothing —
+          // which looked exactly like "Join meeting is broken". A `video` entry
+          // can be a `sip:` room too, so the scheme is checked there as well.
+          //
+          // Dial-in details are not lost: they are extracted separately into
+          // event.dialIn / event.phoneNumbers just below.
+          const isWebUri = ep => /^https?:\/\//i.test(ep?.uri || '');
           const videoEntry = item.conferenceData.entryPoints.find(
-            ep => ep.entryPointType === 'video'
+            ep => ep.entryPointType === 'video' && isWebUri(ep)
           );
-          meetingLink = videoEntry?.uri || item.conferenceData.entryPoints[0]?.uri || null;
+          const openable = item.conferenceData.entryPoints.find(isWebUri);
+          meetingLink = videoEntry?.uri || openable?.uri || null;
         }
         // Also check description for meeting links
         if (!meetingLink && item.description) {

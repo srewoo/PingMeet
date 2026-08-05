@@ -1,4 +1,3 @@
-import { logger } from '../utils/logger.js';
 /**
  * Injected Script - Runs in page's MAIN world to intercept fetch/XHR requests
  * This script is injected by calendar-reader.js and outlook-reader.js
@@ -9,6 +8,37 @@ import { logger } from '../utils/logger.js';
  * 3. React/Angular state extraction
  * 4. LocalStorage/SessionStorage reading
  */
+
+// NOTE: this file is deliberately SELF-CONTAINED — no imports, no shared modules.
+//
+// It is injected into the PAGE's main world via a <script src> tag, so:
+//   - it is a classic script (a top-level `import` threw "Cannot use import
+//     statement outside a module" and stopped the file executing, which silently
+//     killed the fetch/XHR interception path entirely);
+//   - it runs in page context, where extension globals do NOT exist.
+//
+// So the logger is inlined here rather than shared. Keep the redaction rules in
+// step with utils/logger.js.
+const logger = (() => {
+  const PREFIX = 'PingMeet:';
+  const redact = args =>
+    args.map(a =>
+      typeof a === 'string'
+        ? a
+            .replace(/ya29\.[A-Za-z0-9_-]+/g, 'ya29.<redacted>')
+            .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '<jwt-redacted>')
+            .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer <redacted>')
+        : a
+    );
+  // Page context has no chrome.runtime, so dev-detection isn't available here.
+  // Debug/info stay silent; warnings and errors always surface.
+  return {
+    debug() {},
+    info() {},
+    warn: (...args) => console.warn(PREFIX, ...redact(args)),
+    error: (...args) => console.error(PREFIX, ...redact(args)),
+  };
+})();
 
 (function () {
   'use strict';
