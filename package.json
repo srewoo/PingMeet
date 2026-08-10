@@ -1,6 +1,6 @@
 {
   "name": "pingmeet",
-  "version": "1.8",
+  "version": "1.9",
   "description": "Never miss a call again. Get desktop reminders and notifications before your meetings start, right from your browser.",
   "type": "module",
   "scripts": {

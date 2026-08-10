@@ -227,6 +227,53 @@ describe('ActionItems.normaliseItems', () => {
     const [item] = ActionItems.normaliseItems([{ action: 'x', quote: 'q'.repeat(500) }]);
     expect(item.quote.length).toBe(300);
   });
+
+  it('nulls placeholder owners rather than showing them as an attribution', () => {
+    // Models write these instead of the null the prompt asks for. "Owner:
+    // unknown" reads as a real attribution to the user.
+    for (const owner of ['null', 'Unknown', 'N/A', 'TBD', 'the team', 'unassigned', 'None.']) {
+      const [item] = ActionItems.normaliseItems([{ action: 'x', owner }]);
+      expect(item.owner).toBeNull();
+    }
+  });
+
+  it('keeps a real name that merely looks unusual', () => {
+    const [item] = ActionItems.normaliseItems([{ action: 'x', owner: 'Nan Li' }]);
+    expect(item.owner).toBe('Nan Li');
+  });
+});
+
+describe('ActionItems.buildPrompt — grounding the model', () => {
+  const event = {
+    title: 'Release sync',
+    startTime: '2026-08-07T10:00:00.000Z', // a Friday
+    attendees: [{ name: 'Priya Sharma' }, { email: 'bob@example.com' }],
+  };
+
+  it('anchors relative due dates with the meeting date AND weekday', () => {
+    // "by Friday" is unresolvable unless the model knows what day the call was.
+    const prompt = ActionItems.buildPrompt('Alice: hi', event, null);
+    expect(prompt).toContain('2026-08-07');
+    expect(prompt).toContain('Friday');
+  });
+
+  it('supplies canonical attendee spellings for owner attribution', () => {
+    const prompt = ActionItems.buildPrompt('Alice: hi', event, null);
+    expect(prompt).toContain('Priya Sharma');
+    expect(prompt).toContain('bob@example.com');
+  });
+
+  it('falls back to the captured start time when no calendar event is known', () => {
+    const prompt = ActionItems.buildPrompt('Alice: hi', null, {
+      meta: { startTime: '2026-08-07T10:00:00.000Z' },
+    });
+    expect(prompt).toContain('2026-08-07');
+  });
+
+  it('says so when the transcript begins mid-meeting', () => {
+    const prompt = ActionItems.buildPrompt('Alice: hi', event, { truncated: true });
+    expect(prompt).toContain('truncated');
+  });
 });
 
 describe('ActionItems.generate — gating', () => {
@@ -295,6 +342,273 @@ describe('ActionItems.generate — gating', () => {
     expect(result.recap.decisions).toEqual(['Ship Friday']);
     // The recap is the deliverable; the raw conversation is not kept.
     expect(await TranscriptStore.get('m1')).toBeNull();
+  });
+});
+
+// ==================== long meetings ====================
+
+describe('ActionItems.splitDialogue — two-hour meetings', () => {
+  /** ~150k characters of captions, roughly what a two-hour call produces. */
+  const longDialogue = Array.from(
+    { length: 3000 },
+    (_, i) => `Speaker ${i % 4}: ${'word '.repeat(9)}line ${i}`
+  ).join('\n');
+
+  it('leaves an ordinary meeting as a single request', () => {
+    const chunks = ActionItems.splitDialogue('Alice: short call\nBob: agreed');
+    expect(chunks).toHaveLength(1);
+  });
+
+  it('splits a long meeting into model-sized pieces', () => {
+    const chunks = ActionItems.splitDialogue(longDialogue);
+
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(ActionItems.MAX_PROMPT_CHARS);
+    }
+  });
+
+  it('never cuts a caption line in half', () => {
+    for (const chunk of ActionItems.splitDialogue(longDialogue)) {
+      for (const line of chunk.split('\n')) {
+        expect(longDialogue.includes(line)).toBe(true);
+      }
+    }
+  });
+
+  it('overlaps consecutive chunks so a commitment on the seam survives', () => {
+    const chunks = ActionItems.splitDialogue(longDialogue);
+    const tail = chunks[0].split('\n').slice(-1)[0];
+    expect(chunks[1].split('\n')).toContain(tail);
+  });
+
+  it('caps the number of requests one recap can make', () => {
+    const huge = Array.from({ length: 40000 }, (_, i) => `Speaker: line ${i}`).join('\n');
+    expect(ActionItems.splitDialogue(huge).length).toBeLessThanOrEqual(ActionItems.MAX_CHUNKS);
+  });
+});
+
+describe('ActionItems.combineParts — merging chunk extractions', () => {
+  it('dedupes action items the chunk overlap showed twice', () => {
+    const combined = ActionItems.combineParts([
+      { summary: 'First half.', items: [{ action: 'Ship the release' }], decisions: ['Ship'] },
+      { summary: 'Second half.', items: [{ action: 'ship the release!' }], decisions: ['Ship'] },
+    ]);
+
+    expect(combined.items).toHaveLength(1);
+    expect(combined.decisions).toEqual(['Ship']);
+  });
+
+  it('fills in an owner or due date a later chunk supplied', () => {
+    const combined = ActionItems.combineParts([
+      { items: [{ action: 'Send the deck', owner: null, due: null }] },
+      { items: [{ action: 'Send the deck', owner: 'Bob', due: '2026-08-10' }] },
+    ]);
+
+    expect(combined.items[0]).toMatchObject({ owner: 'Bob', due: '2026-08-10' });
+  });
+
+  it('keeps the per-chunk summaries in meeting order', () => {
+    const combined = ActionItems.combineParts([
+      { summary: 'Opened with metrics.', items: [] },
+      { summary: 'Closed on pricing.', items: [] },
+    ]);
+
+    expect(combined.summary).toBe('Opened with metrics. Closed on pricing.');
+  });
+});
+
+describe('ActionItems.generate — long meeting end to end', () => {
+  afterEach(() => jest.clearAllMocks());
+
+  const respond = content => ({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({ choices: [{ message: { content } }] }),
+  });
+
+  async function seedLongTranscript() {
+    installStorage({ aiApiKey: { apiKey: 'k', provider: 'openai', model: 'gpt-4o' } });
+    const segments = Array.from({ length: 2500 }, (_, i) => ({
+      text: `${'word '.repeat(10)}line ${i}`,
+      speaker: `Speaker ${i % 3}`,
+      at: i,
+    }));
+    await TranscriptStore.append('long', segments);
+  }
+
+  it('extracts every chunk and merges them into one recap', async () => {
+    await seedLongTranscript();
+
+    let call = 0;
+    global.fetch = jest.fn(() => {
+      call += 1;
+      return Promise.resolve(
+        respond(
+          `{"summary":"Part ${call}.","items":[{"action":"Task ${call}","owner":null,"due":null,"quote":"q"}],"decisions":[]}`
+        )
+      );
+    });
+
+    const result = await ActionItems.generate('long', { title: 'Quarterly review' });
+
+    expect(result.success).toBe(true);
+    expect(global.fetch.mock.calls.length).toBeGreaterThan(1);
+    expect(result.recap.chunkCount).toBe(global.fetch.mock.calls.length);
+    expect(result.recap.items).toHaveLength(global.fetch.mock.calls.length);
+    expect(await TranscriptStore.get('long')).toBeNull();
+  });
+
+  it('tells the model which part of the meeting it is looking at', async () => {
+    await seedLongTranscript();
+    global.fetch = jest.fn(() => Promise.resolve(respond('{"summary":"x","items":[]}')));
+
+    await ActionItems.generate('long');
+
+    const firstBody = JSON.parse(global.fetch.mock.calls[0][1].body);
+    expect(firstBody.messages[1].content).toContain('part 1 of');
+  });
+
+  it('still produces a recap when one chunk fails, and flags the gap', async () => {
+    await seedLongTranscript();
+
+    let call = 0;
+    global.fetch = jest.fn(() => {
+      call += 1;
+      if (call === 1) {
+        return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) });
+      }
+      return Promise.resolve(respond('{"summary":"ok","items":[],"decisions":[]}'));
+    });
+
+    const result = await ActionItems.generate('long');
+
+    expect(result.success).toBe(true);
+    expect(result.recap.transcriptTruncated).toBe(true);
+  });
+
+  it('reports llm_error and keeps the transcript when every chunk fails', async () => {
+    await seedLongTranscript();
+    global.fetch = jest.fn(() =>
+      Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) })
+    );
+
+    const result = await ActionItems.generate('long');
+
+    expect(result.success).toBe(false);
+    expect(result.reason).toBe('llm_error');
+    expect(await TranscriptStore.get('long')).not.toBeNull();
+  });
+});
+
+// ==================== provider parameter compatibility ====================
+
+describe('LLMClient — reasoning/thinking model parameters', () => {
+  afterEach(() => jest.clearAllMocks());
+
+  const ok = () => ({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({ choices: [{ message: { content: '{"items":[]}' } }] }),
+  });
+
+  it('classifies o-series and gpt-5 as reasoning models', () => {
+    expect(LLMClient.isReasoningModel('o1-mini')).toBe(true);
+    expect(LLMClient.isReasoningModel('o3')).toBe(true);
+    expect(LLMClient.isReasoningModel('gpt-5.1')).toBe(true);
+    expect(LLMClient.isReasoningModel('gpt-4o')).toBe(false);
+  });
+
+  it('sends max_completion_tokens and no temperature for a reasoning model', async () => {
+    installStorage({ aiApiKey: { apiKey: 'k', provider: 'openai', model: 'o3' } });
+    global.fetch = jest.fn(() => Promise.resolve(ok()));
+
+    await LLMClient.complete({ system: 's', user: 'u', maxTokens: 900, temperature: 0.2 });
+
+    const body = JSON.parse(global.fetch.mock.calls[0][1].body);
+    expect(body.max_completion_tokens).toBe(900);
+    expect(body.max_tokens).toBeUndefined();
+    expect(body).not.toHaveProperty('temperature');
+  });
+
+  it('sends max_tokens and temperature for an ordinary chat model', async () => {
+    installStorage({ aiApiKey: { apiKey: 'k', provider: 'openai', model: 'gpt-4o' } });
+    global.fetch = jest.fn(() => Promise.resolve(ok()));
+
+    await LLMClient.complete({ system: 's', user: 'u', maxTokens: 900, temperature: 0.2 });
+
+    const body = JSON.parse(global.fetch.mock.calls[0][1].body);
+    expect(body.max_tokens).toBe(900);
+    expect(body.temperature).toBe(0.2);
+  });
+
+  it('retries with max_completion_tokens when the API rejects max_tokens', async () => {
+    // The failure the user hit: an unrecognised model name on the old side of
+    // the split. One retry beats failing the whole feature.
+    installStorage({ aiApiKey: { apiKey: 'k', provider: 'openai', model: 'my-custom-alias' } });
+
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        json: () =>
+          Promise.resolve({
+            error: {
+              message:
+                "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+            },
+          }),
+      })
+      .mockResolvedValueOnce(ok());
+
+    const result = await LLMClient.complete({ system: 's', user: 'u' });
+
+    expect(result.success).toBe(true);
+    const retryBody = JSON.parse(global.fetch.mock.calls[1][1].body);
+    expect(retryBody.max_completion_tokens).toBeDefined();
+    expect(retryBody.max_tokens).toBeUndefined();
+    expect(retryBody).not.toHaveProperty('temperature');
+  });
+
+  it('drops temperature when the model refuses a custom value', async () => {
+    installStorage({ aiApiKey: { apiKey: 'k', provider: 'openai', model: 'gpt-4o' } });
+
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        json: () =>
+          Promise.resolve({
+            error: {
+              message: "Unsupported value: 'temperature' does not support 0.2 with this model.",
+            },
+          }),
+      })
+      .mockResolvedValueOnce(ok());
+
+    const result = await LLMClient.complete({ system: 's', user: 'u' });
+
+    expect(result.success).toBe(true);
+    expect(JSON.parse(global.fetch.mock.calls[1][1].body)).not.toHaveProperty('temperature');
+  });
+
+  it('surfaces an unrelated API error instead of retrying blindly', async () => {
+    installStorage({ aiApiKey: { apiKey: 'k', provider: 'openai', model: 'gpt-4o' } });
+    global.fetch = jest.fn(() =>
+      Promise.resolve({
+        ok: false,
+        status: 401,
+        json: () => Promise.resolve({ error: { message: 'Incorrect API key provided' } }),
+      })
+    );
+
+    const result = await LLMClient.complete({ system: 's', user: 'u' });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Incorrect API key');
+    expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 });
 

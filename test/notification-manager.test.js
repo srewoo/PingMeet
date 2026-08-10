@@ -125,4 +125,71 @@ describe('NotificationManager', () => {
     expect(chrome.notifications.create).toHaveBeenCalled();
     expect(chrome.windows.create).toHaveBeenCalled();
   });
+
+  describe('offscreen document lifecycle', () => {
+    beforeEach(() => {
+      chrome.offscreen.closeDocument = jest.fn(() => Promise.resolve());
+      // Reset the shared queue so one test's failure can't leak into the next.
+      NotificationManager.offscreenQueue = Promise.resolve();
+    });
+
+    test('concurrent sound + voice create only one offscreen document', async () => {
+      // The real API allows a single document; getContexts starts empty and
+      // reports the document once creation succeeds.
+      let exists = false;
+      chrome.runtime.getContexts = jest.fn(() =>
+        Promise.resolve(exists ? [{ contextType: 'OFFSCREEN_DOCUMENT' }] : [])
+      );
+      chrome.offscreen.createDocument = jest.fn(() => {
+        exists = true;
+        return Promise.resolve();
+      });
+
+      await Promise.all([
+        NotificationManager.playSound(),
+        NotificationManager.speakReminder(mockEvent, {}),
+      ]);
+
+      expect(chrome.offscreen.createDocument).toHaveBeenCalledTimes(1);
+    });
+
+    test('retries a creation that a concurrent close interrupted', async () => {
+      chrome.runtime.getContexts = jest.fn(() => Promise.resolve([]));
+      chrome.offscreen.createDocument = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('Offscreen document closed before fully loading.'))
+        .mockResolvedValueOnce(undefined);
+
+      await NotificationManager.playSound();
+
+      expect(chrome.offscreen.createDocument).toHaveBeenCalledTimes(2);
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'PLAY_SOUND' })
+      );
+    });
+
+    test('treats "single offscreen document" as success, not an error', async () => {
+      chrome.runtime.getContexts = jest.fn(() => Promise.resolve([]));
+      chrome.offscreen.createDocument = jest.fn(() =>
+        Promise.reject(new Error('Only a single offscreen document may be created.'))
+      );
+
+      await expect(NotificationManager.ensureOffscreenDocument()).resolves.toBeUndefined();
+    });
+
+    test('recreates the document when a message cannot be delivered', async () => {
+      chrome.runtime.getContexts = jest.fn(() =>
+        Promise.resolve([{ contextType: 'OFFSCREEN_DOCUMENT' }])
+      );
+      chrome.runtime.sendMessage = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('Receiving end does not exist.'))
+        .mockResolvedValueOnce(undefined);
+
+      await NotificationManager.playSound();
+
+      expect(chrome.offscreen.closeDocument).toHaveBeenCalledTimes(1);
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledTimes(2);
+    });
+  });
 });

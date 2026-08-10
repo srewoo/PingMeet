@@ -7,6 +7,7 @@
 import { AI_CONFIG } from './constants.js';
 import { logger } from '../utils/logger.js';
 import { StorageManager } from './storage.js';
+import { LLMClient } from './llm-client.js';
 
 export class AIInsights {
   /**
@@ -131,33 +132,32 @@ Type must be one of: warning, suggestion, info`,
           content: `Analyze these meetings for today and provide insights:\n${meetingsSummary}`,
         },
       ],
-      max_tokens: 300,
     };
 
-    // Only add temperature if not a reasoning model
-    if (!config.model.startsWith('o1') && config.temperature !== undefined) {
+    // Reasoning models (o-series, gpt-5) renamed max_tokens and reject a
+    // custom temperature. LLMClient owns that rule — don't fork it here.
+    const reasoning = LLMClient.isReasoningModel(config.model);
+    requestBody[reasoning ? 'max_completion_tokens' : 'max_tokens'] = 300;
+
+    if (!reasoning && config.temperature !== undefined) {
       requestBody.temperature = config.temperature;
     }
 
     // Try to use JSON mode if supported (GPT-4o, GPT-4-turbo)
-    if (config.model.includes('gpt-4') && !config.model.startsWith('o1')) {
+    if (config.model.includes('gpt-4') && !reasoning) {
       requestBody.response_format = { type: 'json_object' };
       // Modify prompt to ensure it asks for JSON object
       requestBody.messages[1].content = `Analyze these meetings for today and provide insights. Return a JSON object with an "insights" array:\n${meetingsSummary}`;
     }
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-    });
+    let response = await LLMClient.postOpenAI(endpoint, config.apiKey, requestBody);
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error?.message || 'API error');
+      const message = await LLMClient.readError(response);
+      // The API names the token parameter it wants; honour it once.
+      if (!LLMClient.adaptUnsupportedParams(requestBody, message)) throw new Error(message);
+      response = await LLMClient.postOpenAI(endpoint, config.apiKey, requestBody);
+      if (!response.ok) throw new Error(await LLMClient.readError(response));
     }
 
     const data = await response.json();
@@ -167,7 +167,7 @@ Type must be one of: warning, suggestion, info`,
 
     // If using JSON mode, content will be a JSON object with "insights" key
     let insights;
-    if (config.model.includes('gpt-4') && !config.model.startsWith('o1')) {
+    if (config.model.includes('gpt-4') && !reasoning) {
       try {
         const jsonObj = JSON.parse(content);
         insights = jsonObj.insights || jsonObj;

@@ -76,33 +76,97 @@ export class LLMClient {
     }
   }
 
+  /**
+   * Reasoning models (o1/o3/o4, gpt-5) took the older chat-completions knobs
+   * away: `max_tokens` is rejected in favour of `max_completion_tokens`, and
+   * any temperature other than the default is rejected too. Users bring their
+   * own model string, so match on family rather than an allow-list.
+   * @param {string} model
+   */
+  static isReasoningModel(model) {
+    return /^(o\d|gpt-5)/.test(String(model || ''));
+  }
+
   static async callOpenAI(config, { system, user, maxTokens, temperature }) {
     const endpoint = config.customEndpoint || this.ENDPOINTS.openai;
+    const reasoning = this.isReasoningModel(config.model);
     const body = {
       model: config.model,
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },
       ],
-      max_tokens: maxTokens,
     };
-    // o1-family reasoning models reject temperature outright.
-    if (!String(config.model || '').startsWith('o1')) {
+    body[reasoning ? 'max_completion_tokens' : 'max_tokens'] = maxTokens;
+    if (!reasoning) {
       body.temperature = temperature;
     }
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) throw new Error(await this.readError(response));
+    let response = await this.postOpenAI(endpoint, config.apiKey, body);
+
+    // A custom endpoint or an unrecognised model name can still land on the
+    // wrong side of that split — the API tells us exactly which parameter it
+    // wants, so honour it once rather than failing the whole feature.
+    if (!response.ok) {
+      const message = await this.readError(response);
+      if (!this.adaptUnsupportedParams(body, message)) throw new Error(message);
+
+      logger.debug('Retrying OpenAI request with the parameters the model accepts');
+      response = await this.postOpenAI(endpoint, config.apiKey, body);
+      if (!response.ok) throw new Error(await this.readError(response));
+    }
 
     const data = await response.json();
     return data.choices?.[0]?.message?.content || '';
+  }
+
+  static postOpenAI(endpoint, apiKey, body) {
+    return fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * Drop or rename the request parameters an OpenAI-compatible endpoint just
+   * told us it doesn't support. Mutates `body`.
+   *
+   * Covers the two ways a thinking/reasoning model rejects a chat-completions
+   * request: the renamed token limit, and a temperature it won't let us set.
+   *
+   * @returns {boolean} true when something changed and a retry is worthwhile
+   */
+  static adaptUnsupportedParams(body, errorMessage) {
+    const message = String(errorMessage || '');
+    let changed = false;
+
+    const mentionsNewName = message.includes('max_completion_tokens');
+    const mentionsOldName = /(?<!_)max_tokens/.test(message);
+
+    if ('max_tokens' in body && mentionsNewName) {
+      // "'max_tokens' is not supported with this model. Use 'max_completion_tokens'."
+      body.max_completion_tokens = body.max_tokens;
+      delete body.max_tokens;
+      changed = true;
+    } else if ('max_completion_tokens' in body && (mentionsNewName || mentionsOldName)) {
+      // Older or non-OpenAI-hosted endpoints only know the original name.
+      body.max_tokens = body.max_completion_tokens;
+      delete body.max_completion_tokens;
+      changed = true;
+    }
+
+    // Thinking models accept only their default temperature — the same models
+    // that renamed the limit, plus any endpoint that says so explicitly.
+    if ('temperature' in body && (changed || message.includes('temperature'))) {
+      delete body.temperature;
+      changed = true;
+    }
+
+    return changed;
   }
 
   static async callAnthropic(config, { system, user, maxTokens, temperature }) {

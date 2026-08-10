@@ -7,6 +7,9 @@ import { StorageManager } from '../utils/storage.js';
 import { logger } from '../utils/logger.js';
 import { MESSAGE_TYPES, NOTIFICATION_PREFIX, BADGE_COLORS } from '../utils/constants.js';
 
+/** How many times to retry an offscreen creation that a close() interrupted. */
+const OFFSCREEN_CREATE_RETRIES = 2;
+
 export class NotificationManager {
   /**
    * Trigger all configured attention mechanisms
@@ -306,28 +309,115 @@ export class NotificationManager {
    */
   static async playSound() {
     try {
-      // Ensure offscreen document exists
-      await this.ensureOffscreenDocument();
-
-      // Wait a bit for offscreen document to initialize
-      await this.sleep(100);
-
-      // Send message to play sound with error handling
-      try {
-        await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.PLAY_SOUND });
-        logger.debug('Sound alert triggered');
-      } catch (msgError) {
-        // If message fails, the offscreen document might not be ready
-        logger.warn('Failed to send message to offscreen document:', msgError.message);
-
-        // Try recreating the offscreen document and retry once
-        await this.recreateOffscreenDocument();
-        await this.sleep(150);
-        await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.PLAY_SOUND });
-        logger.debug('Sound alert triggered (retry succeeded)');
-      }
+      await this.sendToOffscreen({ type: MESSAGE_TYPES.PLAY_SOUND });
+      logger.debug('Sound alert triggered');
     } catch (error) {
       logger.error('Error playing sound', error);
+    }
+  }
+
+  /**
+   * Deliver a message to the offscreen document, creating it first and
+   * recreating it once if it turns out to be dead.
+   * @param {Object} message
+   */
+  static async sendToOffscreen(message) {
+    await this.ensureOffscreenDocument();
+
+    // Give a freshly created document a moment to attach its message listener.
+    await this.sleep(100);
+
+    try {
+      await chrome.runtime.sendMessage(message);
+    } catch (msgError) {
+      logger.warn('Failed to send message to offscreen document:', msgError.message);
+
+      // The document is unreachable — replace it and try once more.
+      await this.recreateOffscreenDocument();
+      await this.sleep(150);
+      await chrome.runtime.sendMessage(message);
+      logger.debug('Offscreen message delivered on retry');
+    }
+  }
+
+  /**
+   * Serialises every offscreen create/close call.
+   *
+   * A single reminder fires playSound() and speakReminder() at the same time,
+   * and each of them can fall back to recreateOffscreenDocument(). Chrome allows
+   * exactly one offscreen document, so an unsynchronised close() landing while
+   * another create() is still in flight aborts that creation with
+   * "Offscreen document closed before fully loading". Funnelling all offscreen
+   * lifecycle work through one queue removes the race entirely.
+   */
+  static offscreenQueue = Promise.resolve();
+
+  /**
+   * Run a task with exclusive access to the offscreen document lifecycle.
+   * @param {() => Promise<any>} task
+   * @returns {Promise<any>}
+   */
+  static withOffscreenLock(task) {
+    const run = this.offscreenQueue.then(task, task);
+    // Keep the queue alive even if this task rejects; the caller still sees it.
+    this.offscreenQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  /**
+   * Is an offscreen document currently live?
+   * @returns {Promise<boolean|null>} null when Chrome can't tell us (pre-116)
+   */
+  static async offscreenDocumentExists() {
+    if (!chrome.runtime.getContexts) return null;
+    try {
+      const contexts = await chrome.runtime.getContexts({
+        contextTypes: ['OFFSCREEN_DOCUMENT'],
+        documentUrls: [chrome.runtime.getURL('src/offscreen/offscreen.html')],
+      });
+      return contexts.length > 0;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /**
+   * Create the offscreen document, tolerating the two benign lifecycle races.
+   *
+   * - "single offscreen document": someone else won the create — nothing to do.
+   * - "closed before fully loading": a close() clipped this creation. The
+   *   document is gone rather than half-built, so retry rather than surfacing
+   *   an error the user can do nothing about.
+   */
+  static async createOffscreenDocument(attempt = 0) {
+    try {
+      await chrome.offscreen.createDocument({
+        url: 'src/offscreen/offscreen.html',
+        reasons: ['AUDIO_PLAYBACK'],
+        justification: 'Play meeting reminder sound',
+      });
+      logger.debug('Created offscreen document');
+    } catch (error) {
+      const message = error?.message || '';
+
+      if (message.includes('single offscreen document')) {
+        return; // Already there — that's the state we wanted.
+      }
+
+      if (message.includes('closed before fully loading') && attempt < OFFSCREEN_CREATE_RETRIES) {
+        logger.debug(`Offscreen creation was interrupted, retrying (${attempt + 1})`);
+        await this.sleep(100 * (attempt + 1));
+
+        // Another caller may have finished a successful create in the meantime.
+        if ((await this.offscreenDocumentExists()) === true) return;
+
+        return this.createOffscreenDocument(attempt + 1);
+      }
+
+      throw error;
     }
   }
 
@@ -335,38 +425,10 @@ export class NotificationManager {
    * Ensure offscreen document exists (create if needed)
    */
   static async ensureOffscreenDocument() {
-    // Check if offscreen document already exists
-    const offscreenUrl = chrome.runtime.getURL('src/offscreen/offscreen.html');
-
-    try {
-      // Try to check existing contexts (Chrome 116+)
-      if (chrome.runtime.getContexts) {
-        const existingContexts = await chrome.runtime.getContexts({
-          contextTypes: ['OFFSCREEN_DOCUMENT'],
-          documentUrls: [offscreenUrl],
-        });
-
-        if (existingContexts.length > 0) {
-          return; // Already exists
-        }
-      }
-    } catch (e) {
-      // getContexts not available, try creating anyway
-    }
-
-    // Try to create the offscreen document
-    try {
-      await chrome.offscreen.createDocument({
-        url: 'src/offscreen/offscreen.html',
-        reasons: ['AUDIO_PLAYBACK'],
-        justification: 'Play meeting reminder sound',
-      });
-    } catch (error) {
-      // If error is "already exists", that's fine - ignore it
-      if (!error.message?.includes('single offscreen document')) {
-        throw error;
-      }
-    }
+    return this.withOffscreenLock(async () => {
+      if ((await this.offscreenDocumentExists()) === true) return;
+      await this.createOffscreenDocument();
+    });
   }
 
   /**
@@ -374,27 +436,22 @@ export class NotificationManager {
    * Used when the existing document is unresponsive
    */
   static async recreateOffscreenDocument() {
-    try {
-      // Close existing offscreen document
-      await chrome.offscreen.closeDocument();
-      logger.debug('Closed existing offscreen document');
-    } catch (error) {
-      // Ignore error if no document exists
-      logger.debug('No offscreen document to close');
-    }
+    return this.withOffscreenLock(async () => {
+      try {
+        await chrome.offscreen.closeDocument();
+        logger.debug('Closed existing offscreen document');
+      } catch (error) {
+        // Ignore error if no document exists
+        logger.debug('No offscreen document to close');
+      }
 
-    // Create new offscreen document
-    try {
-      await chrome.offscreen.createDocument({
-        url: 'src/offscreen/offscreen.html',
-        reasons: ['AUDIO_PLAYBACK'],
-        justification: 'Play meeting reminder sound',
-      });
-      logger.debug('Created new offscreen document');
-    } catch (error) {
-      logger.error('Error creating offscreen document:', error);
-      throw error;
-    }
+      try {
+        await this.createOffscreenDocument();
+      } catch (error) {
+        logger.error('Error creating offscreen document:', error);
+        throw error;
+      }
+    });
   }
 
   /**
@@ -434,38 +491,17 @@ export class NotificationManager {
    */
   static async speakReminder(event, _settings) {
     try {
-      // Ensure offscreen document exists
-      await this.ensureOffscreenDocument();
-
-      // Wait a bit for offscreen document to initialize
-      await this.sleep(100);
-
       // Calculate minutes until meeting
       const minutesUntil = Math.round((new Date(event.startTime) - new Date()) / 60000);
 
       // Create speech text
       const speechText = `Meeting reminder: ${event.title} starts in ${minutesUntil} minute${minutesUntil !== 1 ? 's' : ''}.`;
 
-      // Send message to speak with error handling
-      try {
-        await chrome.runtime.sendMessage({
-          type: MESSAGE_TYPES.SPEAK_REMINDER,
-          text: speechText,
-        });
-        logger.debug('Voice reminder triggered');
-      } catch (msgError) {
-        // If message fails, the offscreen document might not be ready
-        logger.warn('Failed to send message to offscreen document:', msgError.message);
-
-        // Try recreating the offscreen document and retry once
-        await this.recreateOffscreenDocument();
-        await this.sleep(150);
-        await chrome.runtime.sendMessage({
-          type: MESSAGE_TYPES.SPEAK_REMINDER,
-          text: speechText,
-        });
-        logger.debug('Voice reminder triggered (retry succeeded)');
-      }
+      await this.sendToOffscreen({
+        type: MESSAGE_TYPES.SPEAK_REMINDER,
+        text: speechText,
+      });
+      logger.debug('Voice reminder triggered');
     } catch (error) {
       logger.error('Error speaking reminder', error);
     }
