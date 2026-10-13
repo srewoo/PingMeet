@@ -158,7 +158,7 @@
       </a>
 
       <h1>Privacy Policy</h1>
-      <p class="last-updated">Last updated: August 2026</p>
+      <p class="last-updated">Last updated: September 2026</p>
 
       <div class="highlight">
         <strong>Your privacy matters.</strong> PingMeet is designed with privacy-first principles.
@@ -294,7 +294,7 @@
         <li>We don't keep caption text after action items have been generated</li>
       </ul>
 
-      <h2>AI Insights (Optional Feature)</h2>
+      <h2 id="ai-insights">AI Insights (Optional Feature)</h2>
       <p>If you choose to enable AI-powered meeting insights:</p>
       <ul>
         <li>Your meeting titles and times may be sent to your chosen AI provider</li>
@@ -434,6 +434,66 @@
         </tbody>
       </table>
 
+      <h2>Google API Services User Data Policy</h2>
+      <p>
+        PingMeet's use and transfer of information received from Google APIs adheres to the
+        <a
+          href="https://developers.google.com/terms/api-services-user-data-policy"
+          target="_blank"
+          rel="noopener noreferrer"
+          >Google API Services User Data Policy</a
+        >, including the Limited Use requirements.
+      </p>
+      <h3>Scopes we request, and why</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Scope</th>
+            <th>Why PingMeet needs it</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>calendar.events</code></td>
+            <td>
+              Read your upcoming events so reminders can fire before a meeting starts, and write the
+              two changes you ask for from the popup: creating an event, and declining an
+              invitation.
+            </td>
+          </tr>
+          <tr>
+            <td><code>calendar.calendarlist.readonly</code></td>
+            <td>
+              List the calendars on your account so you can choose which ones PingMeet watches.
+              Reads names only, never event contents.
+            </td>
+          </tr>
+          <tr>
+            <td><code>userinfo.email</code></td>
+            <td>
+              Show which account is connected, so you can tell two accounts apart. Displayed in the
+              extension and never sent anywhere.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <h3>Transfers of Google user data</h3>
+      <p>
+        PingMeet operates no servers, so Google Calendar data never reaches infrastructure we
+        control. There is exactly one case in which it leaves your browser: if you turn on the
+        optional <em>AI Insights</em> feature and supply your own API key, event titles, start
+        times, durations and attendee counts for the day are sent from your browser directly to the
+        AI provider you selected, to generate that day's summary. This transfer is off by default,
+        requires a key you provide, and is described in
+        <a href="#ai-insights">AI Insights</a> above. No other Google user data is transferred to
+        any third party, and none of it is used for advertising, sold, or used to train
+        general-purpose models by us.
+      </p>
+      <p>
+        Google user data is never read by a human, except where you explicitly ask us for support,
+        where it is required for security purposes, or to comply with applicable law.
+      </p>
+
       <h2>Your Rights</h2>
       <p>You have full control over your data:</p>
       <ul>
@@ -466,7 +526,7 @@
           If you have questions about this privacy policy or how PingMeet handles your data, please
           open an issue on our GitHub repository or contact us at:
         </p>
-        <p><a href="mailto:privacy@pingmeet.app">privacy@pingmeet.app</a></p>
+        <p><a href="mailto:srewoo@gmail.com">srewoo@gmail.com</a></p>
       </div>
     </div>
   </body>
