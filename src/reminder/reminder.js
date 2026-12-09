@@ -6,6 +6,7 @@
 
 import { DurationTracker } from '../utils/duration-tracker.js';
 import { logger } from '../utils/logger.js';
+import { parseEventParam, webOpenableUrl } from './event-param.js';
 
 class ReminderWindow {
   constructor() {
@@ -25,16 +26,8 @@ class ReminderWindow {
 
     if (eventData) {
       try {
-        // Decode URI component first
-        const decodedData = decodeURIComponent(eventData);
-
-        // Parse JSON with validation
-        this.event = JSON.parse(decodedData);
-
-        // Validate essential fields
-        if (!this.event || !this.event.startTime) {
-          throw new Error('Invalid event data: missing required fields');
-        }
+        // Single decode only — see parseEventParam for why.
+        this.event = parseEventParam(window.location.search);
 
         this.endTime = new Date(this.event.startTime);
 
@@ -57,8 +50,8 @@ class ReminderWindow {
         this.updateCountdown();
         this.intervalId = setInterval(() => this.updateCountdown(), 1000);
 
-        // Hide join button if no meeting link
-        if (!this.event.meetingLink) {
+        // Hide join button unless there is a link a browser tab can open.
+        if (!this.resolveJoinUrl()) {
           document.getElementById('joinBtn').style.display = 'none';
         }
       } catch (error) {
@@ -669,12 +662,7 @@ class ReminderWindow {
    * Join the meeting
    */
   async join() {
-    // 1. Determine the join URL. Prefer event.meetingLink; fall back to scanning
-    //    the event description for a recognised provider URL.
-    let url = this.event?.meetingLink;
-    if (!url && this.event?.description) {
-      url = this.extractMeetingLinkFromText(this.event.description);
-    }
+    const url = this.resolveJoinUrl();
 
     if (!url) {
       logger.warn('No meeting link to join');
@@ -713,6 +701,18 @@ class ReminderWindow {
       window.open(url, '_blank');
     }
     this.dismiss();
+  }
+
+  /**
+   * The URL Join should open: event.meetingLink, else a provider link found in
+   * the description. Only http(s) — a tel:/sip: link can't be opened in a tab.
+   * @returns {string|null}
+   */
+  resolveJoinUrl() {
+    return (
+      webOpenableUrl(this.event?.meetingLink) ||
+      webOpenableUrl(this.extractMeetingLinkFromText(this.event?.description))
+    );
   }
 
   /**

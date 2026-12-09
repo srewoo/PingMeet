@@ -2451,7 +2451,8 @@ export class CalendarAPI {
         event: {
           id: created.id,
           htmlLink: created.htmlLink,
-          meetingLink: created.conferenceData?.entryPoints?.[0]?.uri,
+          // entryPoints[0] is often the phone (tel:) entry; take the video one.
+          meetingLink: this.extractMeetingLink(created),
         },
       };
     } catch (error) {
