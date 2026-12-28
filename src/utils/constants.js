@@ -26,6 +26,8 @@ export const ALARM_NAMES = {
   // resumes for the same meeting, so using the meeting tab to look something up
   // and coming back does not end capture.
   RECAP_GRACE_PREFIX: 'recapgrace_',
+  // Stops the meeting timer shortly after the scheduled end.
+  AUTO_STOP: 'AUTO_STOP_MEETING_TRACKING',
 };
 
 /**
@@ -99,7 +101,7 @@ export const ALARM_HORIZON_HOURS = 36;
 export const JOIN_CHECK = {
   // How long before start to run the link/account pre-flight.
   PREFLIGHT_LEAD_SECONDS: 30,
-  // How long after a reminder to check whether a meeting tab actually opened.
+  // How long after the meeting starts to check whether the user got in.
   VERIFY_DELAY_SECONDS: 90,
 };
 
@@ -119,7 +121,7 @@ export const DEFAULT_SETTINGS = {
   soundVolume: 70, // 0-100
   dailySummary: true, // Daily summary at 10 AM
   voiceReminder: false, // Voice/spoken reminder toggle
-  aiInsightsEnabled: false, // BETA: AI-powered insights (requires user API key)
+  aiInsightsEnabled: false, // BETA: AI schedule insights (requires user API key)
   dndUntil: 0, // Epoch ms; suppress non-critical notifications until this time (0 = off)
   respectWorkingHours: false, // When true, suppress loud surfaces outside working hours
   workStartHour: 9, // 0-23, inclusive

@@ -96,7 +96,7 @@ describe('NotificationManager', () => {
       expect.objectContaining({
         type: 'popup',
         width: 480,
-        height: 620,
+        height: 660,
         focused: true,
       })
     );

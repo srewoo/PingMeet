@@ -2,7 +2,7 @@
  * Google Calendar API Service
  * Handles OAuth authentication and calendar event fetching
  * All data stays in browser - no external servers
- * Users provide their own OAuth credentials
+ * Tokens stay in this browser
  */
 
 import { logger } from './logger.js';
@@ -21,6 +21,7 @@ import {
   recordSyncToken,
   invalidateSyncToken,
   applySyncBatch,
+  readCache,
   resetAllSyncState,
 } from './sync-window.js';
 
@@ -82,6 +83,16 @@ export class CalendarAPI {
    * trackable) rather than disappearing the moment it starts.
    */
   static FETCH_LOOKBACK_MS = 2 * 60 * 60 * 1000;
+
+  /**
+   * How much further than the horizon a full sync reaches. The sync token only
+   * covers its original window, so without this headroom the very next sync has
+   * already drifted past it and incremental sync never runs.
+   */
+  static BASELINE_HEADROOM_MS = 12 * 60 * 60 * 1000;
+
+  /** Page ceiling per calendar per sync, so a bad token can't loop forever. */
+  static MAX_PAGES = 10;
 
   // ==================== Authenticated fetch ====================
 
@@ -1003,6 +1014,7 @@ export class CalendarAPI {
         accessToken: access_token,
         refreshToken: refresh_token, // Save refresh token for auto-refresh
         expiresAt: expiresAt,
+        authMode: 'advanced',
         connectedAt: new Date().toISOString(),
       });
 
@@ -1412,7 +1424,9 @@ export class CalendarAPI {
           id: `outlook_${item.id}`,
           title: item.subject || 'Untitled Meeting',
           startTime: item.start.dateTime + (item.start.timeZone === 'UTC' ? 'Z' : ''),
-          endTime: item.end?.dateTime + (item.end?.timeZone === 'UTC' ? 'Z' : ''),
+          endTime: item.end?.dateTime
+            ? item.end.dateTime + (item.end.timeZone === 'UTC' ? 'Z' : '')
+            : null,
           location: item.location?.displayName || '',
           description: item.bodyPreview || '',
           meetingLink: this.extractOutlookMeetingLink(item),
@@ -1869,6 +1883,7 @@ export class CalendarAPI {
       const calendarIds = await this.getEnabledGoogleCalendars();
       const allEvents = [];
       let authFailure = null;
+      let failedCalendars = 0;
 
       for (const calId of calendarIds) {
         const outcome = await this.syncOneGoogleCalendar(calId, windowStart, windowEnd);
@@ -1881,6 +1896,7 @@ export class CalendarAPI {
           break;
         }
 
+        if (outcome.failed) failedCalendars++;
         allEvents.push(...outcome.events);
       }
 
@@ -1893,6 +1909,12 @@ export class CalendarAPI {
             : 'Temporary sync problem — retrying automatically.',
           events: [],
         };
+      }
+
+      // Nothing could be read and nothing was cached: report failure so callers
+      // keep the schedule they have instead of treating this as an empty day.
+      if (failedCalendars === calendarIds.length && allEvents.length === 0) {
+        return { success: false, error: 'Google Calendar could not be reached', events: [] };
       }
 
       logger.debug(
@@ -1920,77 +1942,85 @@ export class CalendarAPI {
   static async syncOneGoogleCalendar(calId, windowStart, windowEnd) {
     const plan = await planSync(calId, windowEnd.getTime());
 
-    const params = new URLSearchParams({
-      singleEvents: 'true',
-      maxResults: '250',
-    });
+    const baselineEnd = new Date(windowEnd.getTime() + this.BASELINE_HEADROOM_MS);
+    const params = new URLSearchParams({ singleEvents: 'true', maxResults: '250' });
 
     if (plan.mode === 'incremental') {
-      // syncToken is mutually exclusive with timeMin/timeMax/orderBy — Google
-      // rejects the request outright if they're combined. The token already
+      // syncToken is mutually exclusive with timeMin/timeMax. The token already
       // carries the window from its baseline sync.
       params.set('syncToken', plan.syncToken);
     } else {
+      // No orderBy: Google does not issue a sync token for ordered queries.
       params.set('timeMin', windowStart.toISOString());
-      params.set('timeMax', windowEnd.toISOString());
-      params.set('orderBy', 'startTime');
+      params.set('timeMax', baselineEnd.toISOString());
       logger.debug(`Full sync for calendar ${calId} (${plan.reason})`);
     }
 
-    const result = await this.authedFetch(
-      'google',
-      `${this.GOOGLE_CALENDAR_API}/calendars/${encodeURIComponent(calId)}/events?${params}`,
-      {},
-      { allow404: true }
-    );
+    const items = [];
+    let nextSyncToken = null;
 
-    if (!result.ok) {
-      if (result.authFailed) {
-        return { events: [], authFailure: result.classification };
+    for (let page = 0; page < this.MAX_PAGES; page++) {
+      const result = await this.authedFetch(
+        'google',
+        `${this.GOOGLE_CALENDAR_API}/calendars/${encodeURIComponent(calId)}/events?${params}`,
+        {},
+        { allow404: true }
+      );
+
+      if (!result.ok) {
+        if (result.authFailed) {
+          return { events: [], authFailure: result.classification };
+        }
+
+        // 410 GONE means the sync token is too old to be honoured. Google's
+        // documented remedy is: discard local state and do a full sync. Retry
+        // immediately so this costs one extra request, not a missed sync cycle.
+        if (result.status === 410 && plan.mode === 'incremental') {
+          logger.debug(`Sync token for ${calId} expired (410), falling back to full sync`);
+          await invalidateSyncToken(calId);
+          return this.syncOneGoogleCalendar(calId, windowStart, windowEnd);
+        }
+
+        if (result.status === 404) {
+          logger.warn(`Calendar ${calId} not found, skipping`);
+          return { events: [], authFailure: null };
+        }
+
+        // Serve the last known events. Returning none would look like every
+        // meeting had been cancelled and take their reminders with them.
+        logger.warn(`Calendar ${calId} returned ${result.status}, using cached events`);
+        const cached = Object.values(await readCache(calId));
+        return { events: this.parseGoogleEvents(cached, calId), authFailure: null, failed: true };
       }
 
-      // 410 GONE means the sync token is too old to be honoured. Google's
-      // documented remedy is: discard local state and do a full sync. Retry
-      // immediately so this costs one extra request, not a missed sync cycle.
-      if (result.status === 410) {
-        logger.debug(`Sync token for ${calId} expired (410) — falling back to full sync`);
-        await invalidateSyncToken(calId);
-        return this.syncOneGoogleCalendar(calId, windowStart, windowEnd);
-      }
-
-      if (result.status === 404) {
-        logger.warn(`Calendar ${calId} not found, skipping`);
-        return { events: [], authFailure: null };
-      }
-
-      // A single calendar erroring must not fail the whole sync — the other
-      // calendars' events are still worth having.
-      logger.warn(`Calendar ${calId} returned ${result.status}, skipping`);
-      return { events: [], authFailure: null };
+      items.push(...(result.data?.items || []));
+      nextSyncToken = result.data?.nextSyncToken || null;
+      if (!result.data?.nextPageToken) break;
+      params.set('pageToken', result.data.nextPageToken);
     }
 
     // Merge the batch into the per-calendar cache. For an incremental sync this
     // is essential: the response only contains what changed, so returning it
     // directly would look like the calendar had emptied.
-    const merged = await applySyncBatch(calId, result.data?.items || [], {
+    const merged = await applySyncBatch(calId, items, {
       replace: plan.mode === 'full',
       pruneBeforeMs: windowStart.getTime(),
     });
 
-    if (result.data?.nextSyncToken) {
-      await recordSyncToken(calId, result.data.nextSyncToken, {
+    if (nextSyncToken) {
+      await recordSyncToken(calId, nextSyncToken, {
         wasFull: plan.mode === 'full',
-        anchoredUntil: windowEnd.getTime(),
+        anchoredUntil: baselineEnd.getTime(),
       });
     }
 
-    return { events: this.parseGoogleEvents(merged), authFailure: null };
+    return { events: this.parseGoogleEvents(merged, calId), authFailure: null };
   }
 
   /**
    * Parse Google Calendar API events into PingMeet format
    */
-  static parseGoogleEvents(items) {
+  static parseGoogleEvents(items, calendarId = 'primary') {
     return items
       .filter(item => item.start?.dateTime) // Only timed events, not all-day
       .filter(item => item.status !== 'cancelled') // Skip cancelled meetings
@@ -2030,6 +2060,8 @@ export class CalendarAPI {
         eventType: item.eventType || 'default',
         // Source marker
         source: 'google-api',
+        // Needed to decline: the event lives in this calendar, not always primary.
+        calendarId,
       }));
   }
 
@@ -2533,7 +2565,7 @@ export class CalendarAPI {
   /**
    * Decline a Google Calendar event
    */
-  static async declineGoogleEvent(eventId) {
+  static async declineGoogleEvent(eventId, calendarId = 'primary') {
     try {
       const token = await this.getValidToken();
       if (!token) {
@@ -2542,14 +2574,14 @@ export class CalendarAPI {
 
       // Remove prefix if present (e.g., "outlook_abc123" -> "abc123")
       const cleanEventId = eventId.replace(/^(google_|outlook_)/, '');
+      const eventUrl =
+        `${this.GOOGLE_CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}` +
+        `/events/${encodeURIComponent(cleanEventId)}`;
 
       // First, fetch the event to get current attendees
-      const getResponse = await fetch(
-        `${this.GOOGLE_CALENDAR_API}/calendars/primary/events/${cleanEventId}`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-        }
-      );
+      const getResponse = await fetch(eventUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
 
       if (!getResponse.ok) {
         const error = await getResponse.json();
@@ -2562,29 +2594,18 @@ export class CalendarAPI {
       const attendees = event.attendees || [];
       const userAttendee = attendees.find(a => a.self);
 
-      if (userAttendee) {
-        userAttendee.responseStatus = 'declined';
-      } else {
-        // If not found in attendees (unlikely), add as declined
-        attendees.push({
-          email: event.organizer?.email || '',
-          responseStatus: 'declined',
-          self: true,
-        });
+      if (!userAttendee) {
+        // Adding a made-up entry here would have declined on the organizer's behalf.
+        return { success: false, error: 'You are not on the guest list of this event.' };
       }
+      userAttendee.responseStatus = 'declined';
 
       // Update the event with the modified attendees list
-      const patchResponse = await fetch(
-        `${this.GOOGLE_CALENDAR_API}/calendars/primary/events/${cleanEventId}`,
-        {
-          method: 'PATCH',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ attendees }),
-        }
-      );
+      const patchResponse = await fetch(eventUrl, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attendees }),
+      });
 
       if (!patchResponse.ok) {
         const error = await patchResponse.json();
@@ -2612,17 +2633,20 @@ export class CalendarAPI {
       // Remove prefix if present
       const cleanEventId = eventId.replace(/^(google_|outlook_)/, '');
 
-      const response = await fetch(`${this.MS_GRAPH_API}/me/events/${cleanEventId}/decline`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          comment: 'Declined via PingMeet',
-          sendResponse: true,
-        }),
-      });
+      const response = await fetch(
+        `${this.MS_GRAPH_API}/me/events/${encodeURIComponent(cleanEventId)}/decline`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            comment: 'Declined via PingMeet',
+            sendResponse: true,
+          }),
+        }
+      );
 
       if (!response.ok) {
         const error = await response.json();

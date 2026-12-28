@@ -4,6 +4,13 @@
 
 import { DurationTracker } from './duration-tracker.js';
 import { logger } from '../utils/logger.js';
+import { fromDateKey } from './local-date.js';
+
+const escapeHtml = text =>
+  String(text ?? '').replace(
+    /[&<>"']/g,
+    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]
+  );
 
 export class ReportGenerator {
   /**
@@ -19,208 +26,73 @@ export class ReportGenerator {
     const weekStart = new Date(today);
     weekStart.setDate(weekStart.getDate() - 6);
 
-    const reportHtml = `
-<!DOCTYPE html>
-<html>
+    const reportHtml = `<!DOCTYPE html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <title>PingMeet Weekly Report</title>
   <style>
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      max-width: 800px;
-      margin: 40px auto;
-      padding: 20px;
-      background: #f8f9fa;
+    :root { color-scheme: light dark; --ink: #14233a; --muted: #55637a; --paper: #f6f7fa; --line: #d8dee8; --bar: #1f5fbf; }
+    @media (prefers-color-scheme: dark) {
+      :root { --ink: #eef2f8; --muted: #a5b3c7; --paper: #0f1b2d; --line: #2a3c57; --bar: #8fbdf0; }
     }
-    .header {
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-      color: white;
-      padding: 30px;
-      border-radius: 12px;
-      margin-bottom: 30px;
-    }
-    h1 {
-      margin: 0 0 10px 0;
-      font-size: 32px;
-    }
-    .subtitle {
-      opacity: 0.9;
-      font-size: 16px;
-    }
-    .summary-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-      gap: 20px;
-      margin-bottom: 30px;
-    }
-    .stat-card {
-      background: white;
-      padding: 20px;
-      border-radius: 8px;
-      box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-    }
-    .stat-label {
-      font-size: 12px;
-      color: #6c757d;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      margin-bottom: 8px;
-    }
-    .stat-value {
-      font-size: 28px;
-      font-weight: 700;
-      color: #667eea;
-    }
-    .section {
-      background: white;
-      padding: 25px;
-      border-radius: 8px;
-      margin-bottom: 20px;
-      box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-    }
-    .section-title {
-      font-size: 20px;
-      font-weight: 700;
-      margin-bottom: 20px;
-      color: #212529;
-    }
-    .bar-chart {
-      margin: 10px 0;
-    }
-    .bar-row {
-      display: flex;
-      align-items: center;
-      margin-bottom: 12px;
-    }
-    .bar-label {
-      width: 100px;
-      font-size: 12px;
-      color: #495057;
-    }
-    .bar-container {
-      flex: 1;
-      height: 24px;
-      background: #e9ecef;
-      border-radius: 4px;
-      margin: 0 10px;
-      position: relative;
-      overflow: hidden;
-    }
-    .bar-fill {
-      height: 100%;
-      background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
-      border-radius: 4px;
-      transition: width 0.3s;
-    }
-    .bar-value {
-      font-size: 12px;
-      font-weight: 600;
-      color: #495057;
-      min-width: 50px;
-    }
-    .platform-list {
-      list-style: none;
-      padding: 0;
-    }
-    .platform-item {
-      display: flex;
-      justify-content: space-between;
-      padding: 12px;
-      border-bottom: 1px solid #e9ecef;
-    }
-    .platform-item:last-child {
-      border-bottom: none;
-    }
-    .platform-name {
-      font-weight: 500;
-    }
-    .platform-time {
-      color: #667eea;
-      font-weight: 600;
-    }
-    .footer {
-      text-align: center;
-      margin-top: 40px;
-      padding: 20px;
-      color: #6c757d;
-      font-size: 14px;
-    }
-    @media print {
-      body {
-        background: white;
-      }
-      .header {
-        break-inside: avoid;
-      }
-      .section {
-        break-inside: avoid;
-      }
-    }
+    body { max-width: 640px; margin: 48px auto; padding: 0 24px; background: var(--paper); color: var(--ink); font: 400 14px/20px system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+    h1, h2, p, ul, dl, dd { margin: 0; padding: 0; }
+    h1, h2 { font: 600 20px/24px system-ui, sans-serif; }
+    .header p, .stat-card dt, .footer { color: var(--muted); }
+    .stat-card { padding: 32px 0; }
+    .total { font: 600 72px/72px system-ui, sans-serif; letter-spacing: -0.03em; }
+    .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 24px; }
+    .facts dd { font-weight: 600; }
+    .section { padding: 24px 0; border-top: 1px solid var(--line); }
+    .section h2 { margin-bottom: 16px; }
+    .bar-row { display: grid; grid-template-columns: 64px 1fr 64px; align-items: center; gap: 16px; min-height: 32px; }
+    .bar-chart .bar-fill { height: 16px; min-width: 1px; background: var(--bar); }
+    .bar-value { text-align: right; }
+    .platform-list { list-style: none; }
+    .platform-item { display: flex; justify-content: space-between; min-height: 32px; }
+    .toolbar { display: flex; gap: 8px; margin-bottom: 32px; }
+    .toolbar button { min-height: 40px; padding: 0 16px; border: 1px solid var(--muted); border-radius: 8px; background: transparent; color: inherit; font: 600 14px/20px system-ui, sans-serif; cursor: pointer; }
+    .toolbar button:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+    @media print { .toolbar { display: none; } }
   </style>
 </head>
 <body>
   <div class="header">
     <h1>Weekly Meeting Report</h1>
-    <div class="subtitle">
-      ${this.formatDate(weekStart)} - ${this.formatDate(today)}
-    </div>
+    <p>${this.formatDate(weekStart)} to ${this.formatDate(today)}</p>
   </div>
 
-  <div class="summary-grid">
-    <div class="stat-card">
-      <div class="stat-label">Total Meeting Time</div>
-      <div class="stat-value">${stats.week.formatted}</div>
-    </div>
-    <div class="stat-card">
-      <div class="stat-label">Number of Meetings</div>
-      <div class="stat-value">${stats.week.meetingCount}</div>
-    </div>
-    <div class="stat-card">
-      <div class="stat-label">Daily Average</div>
-      <div class="stat-value">${DurationTracker.formatDuration(stats.week.dailyAverage)}</div>
-    </div>
-    <div class="stat-card">
-      <div class="stat-label">Avg Meeting Length</div>
-      <div class="stat-value">${stats.averageMeetingLength.formatted}</div>
-    </div>
+  <div class="stat-card">
+    <p class="total">${stats.week.formatted}</p>
+    <p>in meetings you joined with PingMeet</p>
+    <dl class="facts">
+      <div><dt>Number of Meetings</dt><dd>${stats.week.meetingCount}</dd></div>
+      <div><dt>Daily Average</dt><dd>${DurationTracker.formatDuration(stats.week.dailyAverage)}</dd></div>
+      <div><dt>Average length</dt><dd>${stats.averageMeetingLength.formatted}</dd></div>
+    </dl>
   </div>
 
   <div class="section">
-    <div class="section-title">Daily Breakdown</div>
+    <h2>Daily Breakdown</h2>
     <div class="bar-chart">
       ${this.renderDailyBreakdown(breakdown)}
     </div>
   </div>
 
   <div class="section">
-    <div class="section-title">Meeting Platforms</div>
+    <h2>Meeting Platforms</h2>
     <ul class="platform-list">
       ${this.renderPlatformBreakdown(platformBreakdown)}
     </ul>
   </div>
 
   <div class="section">
-    <div class="section-title">Insights</div>
+    <h2>Insights</h2>
     ${this.generateInsights(stats, breakdown, platformBreakdown)}
   </div>
 
-  <div class="footer">
-    Generated by PingMeet on ${this.formatDateTime(today)}
-    <br>
-    <small>This report is based on meetings you joined through PingMeet</small>
-  </div>
-
-  <script>
-    // Print button functionality
-    window.addEventListener('load', () => {
-      const printBtn = document.createElement('button');
-      printBtn.textContent = 'Print Report';
-      printBtn.style.cssText = 'position: fixed; top: 20px; right: 20px; padding: 12px 24px; background: #667eea; color: white; border: none; border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 600; box-shadow: 0 4px 8px rgba(0,0,0,0.2);';
-      printBtn.onclick = () => window.print();
-      document.body.appendChild(printBtn);
-    });
-  </script>
+  <p class="footer">Made by PingMeet on ${this.formatDateTime(today)}</p>
 </body>
 </html>
     `;
@@ -237,7 +109,7 @@ export class ReportGenerator {
 
     return Object.entries(breakdown)
       .map(([date, minutes]) => {
-        const dateObj = new Date(date);
+        const dateObj = fromDateKey(date);
         const dayName = days[dateObj.getDay()];
         const percentage = maxMinutes > 0 ? (minutes / maxMinutes) * 100 : 0;
         const formatted = DurationTracker.formatDuration(minutes);
@@ -270,7 +142,7 @@ export class ReportGenerator {
         const formatted = DurationTracker.formatDuration(minutes);
         return `
         <li class="platform-item">
-          <span class="platform-name">${platform}</span>
+          <span class="platform-name">${escapeHtml(platform)}</span>
           <span class="platform-time">${formatted}</span>
         </li>
       `;
@@ -291,7 +163,7 @@ export class ReportGenerator {
     );
 
     if (maxDay.date) {
-      const dayName = new Date(maxDay.date).toLocaleDateString('en-US', { weekday: 'long' });
+      const dayName = fromDateKey(maxDay.date).toLocaleDateString('en-US', { weekday: 'long' });
       insights.push(
         `<strong>Busiest Day:</strong> ${dayName} with ${DurationTracker.formatDuration(maxDay.minutes)} in meetings`
       );
@@ -305,7 +177,7 @@ export class ReportGenerator {
     );
 
     if (minDay.date) {
-      const dayName = new Date(minDay.date).toLocaleDateString('en-US', { weekday: 'long' });
+      const dayName = fromDateKey(minDay.date).toLocaleDateString('en-US', { weekday: 'long' });
       insights.push(
         `<strong>Lightest Day:</strong> ${dayName} with ${DurationTracker.formatDuration(minDay.minutes)} in meetings`
       );
@@ -315,14 +187,14 @@ export class ReportGenerator {
     const topPlatform = Object.entries(platformBreakdown).sort((a, b) => b[1] - a[1])[0];
     if (topPlatform) {
       insights.push(
-        `<strong>Top Platform:</strong> ${topPlatform[0]} (${DurationTracker.formatDuration(topPlatform[1])})`
+        `<strong>Top Platform:</strong> ${escapeHtml(topPlatform[0])} (${DurationTracker.formatDuration(topPlatform[1])})`
       );
     }
 
     // Longest meeting
     if (stats.longestMeeting.minutes > 0) {
       insights.push(
-        `<strong>Longest Meeting:</strong> ${stats.longestMeeting.formatted} - "${stats.longestMeeting.title}"`
+        `<strong>Longest Meeting:</strong> ${stats.longestMeeting.formatted} - "${escapeHtml(stats.longestMeeting.title)}"`
       );
     }
 
@@ -389,11 +261,9 @@ export class ReportGenerator {
    */
   static async openReport() {
     try {
-      const html = await this.generateWeeklyReport();
-      const blob = new Blob([html], { type: 'text/html' });
-      const url = URL.createObjectURL(blob);
-
-      await chrome.tabs.create({ url: url });
+      // An extension page, not a blob: the extension CSP blocks a blob's inline
+      // script, which is why the Print button never appeared.
+      await chrome.tabs.create({ url: chrome.runtime.getURL('src/report/report.html') });
 
       logger.debug('Report opened in new tab');
     } catch (error) {

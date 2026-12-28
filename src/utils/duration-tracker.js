@@ -4,6 +4,7 @@
 
 import { logger } from '../utils/logger.js';
 import { StorageManager } from './storage.js';
+import { localDateKey } from './local-date.js';
 
 export class DurationTracker {
   static STORAGE_KEY = 'meeting_durations';
@@ -26,7 +27,7 @@ export class DurationTracker {
         endTime: endTime.toISOString(),
         durationMinutes: Math.round(duration),
         platform: this.detectPlatform(event.meetingLink),
-        date: new Date(startTime).toISOString().split('T')[0], // YYYY-MM-DD
+        date: localDateKey(startTime),
       };
 
       const durations = await this.getAllDurations();
@@ -83,7 +84,7 @@ export class DurationTracker {
    */
   static async getTodaysDuration() {
     const durations = await this.getAllDurations();
-    const today = new Date().toISOString().split('T')[0];
+    const today = localDateKey();
 
     const todaysDurations = durations.filter(d => d.date === today);
     return todaysDurations.reduce((sum, d) => sum + d.durationMinutes, 0);
@@ -120,7 +121,7 @@ export class DurationTracker {
     for (let i = 6; i >= 0; i--) {
       const date = new Date(today);
       date.setDate(date.getDate() - i);
-      const dateStr = date.toISOString().split('T')[0];
+      const dateStr = localDateKey(date);
       breakdown[dateStr] = 0;
     }
 
@@ -211,6 +212,13 @@ export class DurationTracker {
    * @param {Object} event - Meeting event
    */
   static async startTracking(event) {
+    const active = await this.getActiveTracking();
+    if (active) {
+      // Rejoining the same call continues its timer; a new call closes the old one.
+      if (active.eventId === event.id) return;
+      await this.stopTracking();
+    }
+
     const activeTracking = {
       eventId: event.id,
       event: event,

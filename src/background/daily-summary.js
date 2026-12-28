@@ -50,6 +50,13 @@ export class DailySummary {
         return;
       }
 
+      // A summary is never urgent: respect quiet mode and days off.
+      const settings = await StorageManager.getSettings();
+      if (NotificationManager.isQuiet(settings)) {
+        logger.debug('Skipping daily summary during quiet time');
+        return;
+      }
+
       // Coalesce with reminder notifications: if a meeting reminder is due
       // within ±5 minutes of now, skip the summary so we don't pile two popups
       // on top of each other.
@@ -129,6 +136,7 @@ export class DailySummary {
           email: a.email,
         })),
         hasConflict: event.hasConflict,
+        source: event.source,
       }));
 
       const eventsData = encodeURIComponent(JSON.stringify(sanitizedEvents));
@@ -187,7 +195,7 @@ export class DailySummary {
       await chrome.notifications.create('daily_summary', {
         type: 'basic',
         iconUrl: chrome.runtime.getURL('assets/icons/icon-128.png'),
-        title: '📅 Your Day Ahead',
+        title: 'Your Day Ahead',
         message: 'No meetings scheduled for today. Enjoy your focus time!',
         priority: 1,
       });
@@ -197,7 +205,7 @@ export class DailySummary {
       await chrome.notifications.create('daily_summary', {
         type: 'basic',
         iconUrl: chrome.runtime.getURL('assets/icons/icon-128.png'),
-        title: `📅 Today: ${events.length} Meeting${events.length > 1 ? 's' : ''}`,
+        title: `Today: ${events.length} Meeting${events.length > 1 ? 's' : ''}`,
         message: summary,
         priority: 1,
         requireInteraction: false,

@@ -930,16 +930,36 @@ describe('RecapController.resolveMeetingKey — popup/content-script key agreeme
     expect(key).toBe(RecapController.eventKey(event));
   });
 
-  it('falls back to the in-progress meeting rather than an ad-hoc key', async () => {
-    // Without this fallback the content script asked about `adhoc_...` while the
-    // popup had approved `meeting_...`, so capture never started despite the
-    // user clicking approve.
+  it('never files an unrelated call under the meeting that is in progress', async () => {
+    // The key carries consent: borrowing it captured calls nobody approved.
     installStorage({ events: [event] });
     const key = await RecapController.resolveMeetingKey(
-      'https://meet.google.com/unrecognised-format',
+      'https://meet.google.com/zzz-yyyy-xxx',
       'google-meet'
     );
-    expect(key).toBe(RecapController.eventKey(event));
+    expect(key).toBe('adhoc_google-meet_meet:zzz-yyyy-xxx');
+  });
+
+  it('gives a page that is not a call no key at all', async () => {
+    installStorage({ events: [event] });
+    expect(
+      await RecapController.resolveMeetingKey('https://meet.google.com/landing', 'google-meet')
+    ).toBeNull();
+  });
+
+  it('matches Teams, whose web URL has no meeting id, only when one meeting fits', async () => {
+    const teams = {
+      ...event,
+      title: 'Teams sync',
+      meetingLink: 'https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc123%40thread.v2/0',
+    };
+    installStorage({ events: [event, teams] });
+    const url = 'https://teams.microsoft.com/v2/';
+    expect(await RecapController.resolveMeetingKey(url, 'ms-teams')).toBe(
+      RecapController.eventKey(teams)
+    );
+    installStorage({ events: [teams, { ...teams, title: 'Another' }] });
+    expect(await RecapController.resolveMeetingKey(url, 'ms-teams')).toBeNull();
   });
 
   it('only uses an ad-hoc key when there is genuinely no matching meeting', async () => {

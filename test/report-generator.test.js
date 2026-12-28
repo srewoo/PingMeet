@@ -63,6 +63,7 @@ describe('ReportGenerator', () => {
 
     // Mock Chrome APIs
     global.chrome = {
+      runtime: { getURL: path => `chrome-extension://test/${path}` },
       downloads: {
         download: jest.fn(() => Promise.resolve()),
       },
@@ -91,7 +92,7 @@ describe('ReportGenerator', () => {
 
       expect(html).toContain('<!DOCTYPE html>');
       expect(html).toContain('Weekly Meeting Report');
-      expect(html).toContain('Total Meeting Time');
+      expect(html).toContain('in meetings you joined with PingMeet');
       expect(html).toContain('Number of Meetings');
       expect(html).toContain('Daily Breakdown');
       expect(html).toContain('Meeting Platforms');
@@ -122,11 +123,20 @@ describe('ReportGenerator', () => {
       expect(html).toContain('.bar-chart');
     });
 
-    test('should include print functionality', async () => {
-      const html = await ReportGenerator.generateWeeklyReport();
+    test('carries no inline script, which the extension CSP would block', async () => {
+      expect(await ReportGenerator.generateWeeklyReport()).not.toContain('<script');
+    });
 
-      expect(html).toContain('<script>');
-      expect(html).toContain('window.print()');
+    test('a meeting title cannot inject markup', () => {
+      const html = ReportGenerator.generateInsights(
+        {
+          week: { dailyAverage: 0 },
+          longestMeeting: { minutes: 60, formatted: '1h', title: '<img src=x>' },
+        },
+        {},
+        {}
+      );
+      expect(html).toContain('&lt;img src=x&gt;');
     });
   });
 
@@ -359,26 +369,10 @@ describe('ReportGenerator', () => {
   });
 
   describe('openReport', () => {
-    test('should create blob with HTML content', async () => {
+    test('opens the extension page, where Print can actually run', async () => {
       await ReportGenerator.openReport();
-
-      expect(global.Blob).toHaveBeenCalledWith(
-        expect.arrayContaining([expect.stringContaining('<!DOCTYPE html>')]),
-        { type: 'text/html' }
-      );
-    });
-
-    test('should create object URL', async () => {
-      await ReportGenerator.openReport();
-
-      expect(global.URL.createObjectURL).toHaveBeenCalled();
-    });
-
-    test('should open new tab with report', async () => {
-      await ReportGenerator.openReport();
-
       expect(chrome.tabs.create).toHaveBeenCalledWith({
-        url: 'blob:mock-url',
+        url: expect.stringContaining('src/report/report.html'),
       });
     });
 

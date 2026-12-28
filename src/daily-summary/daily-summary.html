@@ -3,54 +3,31 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Your Day Ahead</title>
-    <link rel="stylesheet" href="daily-summary.css" />
+    <title>Today's meetings</title>
+    <link rel="stylesheet" href="../ui/tokens.css" />
+    <link rel="stylesheet" href="../ui/scene.css" />
+    <link rel="stylesheet" href="../ui/window.css" />
   </head>
   <body>
-    <div class="container">
-      <header class="header">
-        <div class="logo">
-          <img src="../../assets/icons/icon-32.png" alt="PingMeet" class="logo-icon" />
-          <span class="logo-text">PingMeet</span>
-        </div>
-        <button class="close-btn" id="closeBtn" aria-label="Close">&times;</button>
-      </header>
+    <header class="scene window-scene" id="scene">
+      <div class="scene-sun"></div>
+      <div>
+        <p class="countdown-label" id="date"></p>
+        <h1 class="countdown" id="count"></h1>
+      </div>
+      <div class="glass">
+        <p class="glass-title" id="headline"></p>
+        <p class="muted" id="subline"></p>
+      </div>
+    </header>
 
-      <main class="main">
-        <h1 class="title" id="title">Your Day Ahead</h1>
-        <div class="subtitle" id="subtitle"></div>
-
-        <div class="stats-container" id="statsContainer">
-          <div class="stat">
-            <span class="stat-value" id="meetingCount">0</span>
-            <span class="stat-label">Meetings</span>
-          </div>
-          <div class="stat">
-            <span class="stat-value" id="totalTime">0h</span>
-            <span class="stat-label">Total Time</span>
-          </div>
-          <div class="stat" id="conflictStat" style="display: none">
-            <span class="stat-value conflict" id="conflictCount">0</span>
-            <span class="stat-label">Conflicts</span>
-          </div>
-        </div>
-
-        <div class="meetings-list" id="meetingsList">
-          <!-- Meetings will be populated here -->
-        </div>
-
-        <div class="no-meetings hidden" id="noMeetings">
-          <div class="no-meetings-icon">&#127881;</div>
-          <div class="no-meetings-text">No meetings scheduled for today!</div>
-          <div class="no-meetings-subtext">Enjoy your focus time.</div>
-        </div>
-
-        <div class="actions">
-          <button class="action-btn primary-btn" id="openCalendarBtn">Open Calendar</button>
-          <button class="action-btn dismiss-btn" id="dismissBtn">Dismiss</button>
-        </div>
-      </main>
-    </div>
+    <main class="window-sheet">
+      <ul class="day-list" id="meetingsList"></ul>
+      <div class="button-row">
+        <button class="btn" id="openCalendarBtn">Open calendar</button>
+        <button class="btn" id="dismissBtn">Close</button>
+      </div>
+    </main>
 
     <script type="module" src="daily-summary.js"></script>
   </body>

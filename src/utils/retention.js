@@ -350,6 +350,7 @@ export class Retention {
       'aiInsightsCache',
       'active_meeting',
       'activeMeetingTabId',
+      'meetingMarks',
     ];
 
     const prefixed = Object.keys(all).filter(
