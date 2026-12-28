@@ -169,18 +169,20 @@ export class LLMClient {
     return changed;
   }
 
-  static async callAnthropic(config, { system, user, maxTokens, temperature }) {
+  static async callAnthropic(config, { system, user, maxTokens }) {
     const response = await fetch(this.ENDPOINTS.anthropic, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': config.apiKey,
         'anthropic-version': '2023-06-01',
+        // Without this the API refuses requests that come from a browser context.
+        'anthropic-dangerous-direct-browser-access': 'true',
       },
       body: JSON.stringify({
         model: config.model,
         max_tokens: maxTokens,
-        temperature,
+        // No temperature: current Claude models reject non-default values.
         // Anthropic takes the system prompt as a top-level field, not a message.
         system,
         messages: [{ role: 'user', content: user }],
@@ -189,14 +191,15 @@ export class LLMClient {
     if (!response.ok) throw new Error(await this.readError(response));
 
     const data = await response.json();
-    return data.content?.[0]?.text || '';
+    return data.content?.find(block => block.type === 'text' || block.text)?.text || '';
   }
 
   static async callGoogle(config, { system, user, maxTokens, temperature }) {
-    const endpoint = this.ENDPOINTS.google.replace('{model}', config.model);
-    const response = await fetch(`${endpoint}?key=${encodeURIComponent(config.apiKey)}`, {
+    const endpoint = this.ENDPOINTS.google.replace('{model}', encodeURIComponent(config.model));
+    const response = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      // Header, not ?key=: URLs end up in logs and history.
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.apiKey },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
         contents: [{ parts: [{ text: user }] }],
@@ -207,6 +210,16 @@ export class LLMClient {
 
     const data = await response.json();
     return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  }
+
+  /**
+   * Origin to request host access for, or null when the provider already allows
+   * browser calls. A custom endpoint usually sends no CORS headers.
+   */
+  static permissionOrigin(config) {
+    if (config?.provider !== 'custom') return null;
+    const url = new URL(config.customEndpoint);
+    return `${url.protocol}//${url.hostname}/*`;
   }
 
   /** Pull the most useful message out of a provider error body. */

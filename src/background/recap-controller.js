@@ -21,6 +21,8 @@ import { StorageManager } from '../utils/storage.js';
 import { TranscriptStore } from '../utils/transcript-store.js';
 import { ActionItems } from '../utils/action-items.js';
 import { LLMClient } from '../utils/llm-client.js';
+import { extractMeetingCode, platformForUrl } from '../utils/meeting-url.js';
+import { meetingKeyFor } from '../utils/meeting-marks.js';
 import {
   ALARM_NAMES,
   MEETING_TAB_PATTERNS,
@@ -102,6 +104,10 @@ export class RecapController {
     }
 
     const consent = await this.getConsent();
+    // A "no" for this meeting beats standing consent, or Stop would not stop.
+    if (meetingKey && consent.dismissed?.[meetingKey] && !consent.approved?.[meetingKey]) {
+      return { allowed: false, reason: 'dismissed' };
+    }
     if (consent.mode === 'always') {
       return { allowed: true, reason: 'standing_consent' };
     }
@@ -189,6 +195,8 @@ export class RecapController {
    */
   static async handlePermissionCheck(message, sender) {
     const meetingKey = await this.resolveMeetingKey(message.url, message.platform);
+    // A lobby, a settings page or the Teams chat view is not a call.
+    if (!meetingKey) return { allowed: false, meetingKey: null, reason: 'not_in_meeting' };
     const verdict = await this.isCaptureAllowed(meetingKey);
 
     if (verdict.allowed && sender?.tab?.id) {
@@ -422,13 +430,8 @@ export class RecapController {
     }
   }
 
-  /** Best-guess platform id from a tab URL. */
   static platformForUrl(url) {
-    const str = String(url || '');
-    if (/meet\.google\.com/i.test(str)) return 'google-meet';
-    if (/zoom\.(us|com)/i.test(str)) return 'zoom';
-    if (/teams\.(microsoft|live)\.com/i.test(str)) return 'ms-teams';
-    return 'unknown';
+    return platformForUrl(url);
   }
 
   /**
@@ -547,85 +550,48 @@ export class RecapController {
   // ==================== meeting resolution ====================
 
   /**
-   * Map a meeting URL to the stored calendar event's alarm-style key, so a recap
-   * can be attached to the right calendar entry.
+   * Map a meeting URL to the calendar event it belongs to, as an alarm-style key.
    *
-   * Falls back to a URL-derived key when no calendar event matches — an ad-hoc
-   * meeting with no invite still deserves a recap.
+   * The key carries consent, so it must never land on a different call. A URL
+   * with its own meeting code either matches an event's code or gets an ad-hoc
+   * key; it does not borrow whichever meeting happens to be on the calendar.
    *
    * @param {string} url
    * @param {string} platform
-   * @returns {Promise<string>}
+   * @returns {Promise<string|null>} null when the page isn't identifiably a call
    */
   static async resolveMeetingKey(url, platform) {
     const events = await StorageManager.getEvents();
     const now = Date.now();
-
-    // Prefer an event whose join link matches and whose time window contains now.
-    const code = this.extractMeetingCode(url);
-    let best = null;
-
-    for (const event of events) {
-      if (!event.meetingLink) continue;
-      const eventCode = this.extractMeetingCode(event.meetingLink);
-      if (!eventCode || !code || eventCode !== code) continue;
-
+    const inWindow = event => {
       const start = new Date(event.startTime).getTime();
       const end = event.endTime ? new Date(event.endTime).getTime() : start + 3600_000;
-      // Generous window: people join early and run over.
-      const inWindow = now >= start - 15 * 60_000 && now <= end + 60 * 60_000;
-      if (inWindow) {
-        best = event;
-        break;
-      }
-      if (!best) best = event;
+      // People join early and run over.
+      return now >= start - 15 * 60_000 && now <= end + 60 * 60_000;
+    };
+
+    const code = extractMeetingCode(url);
+    if (code) {
+      const matches = events.filter(e => extractMeetingCode(e.meetingLink) === code);
+      const best = matches.find(inWindow) || matches[0];
+      return best ? this.eventKey(best) : `adhoc_${platform}_${code}`;
     }
 
-    if (best) return this.eventKey(best);
-
-    // No code match. Before falling back to an ad-hoc key — which would never
-    // line up with the key the popup approved — try the meeting that is actually
-    // in progress right now. Both sides then agree on one calendar event.
-    const inProgress = events.find(event => {
-      if (!event.startTime) return false;
-      const start = new Date(event.startTime).getTime();
-      const end = event.endTime ? new Date(event.endTime).getTime() : start + 3600_000;
-      return now >= start - 15 * 60_000 && now <= end + 60 * 60_000;
-    });
-    if (inProgress) return this.eventKey(inProgress);
-
-    return `adhoc_${platform}_${code || 'unknown'}`;
+    // Teams on the web keeps no meeting id in its URL. Accept the calendar's
+    // word for it only when exactly one meeting on this platform fits.
+    const candidates = events.filter(
+      e => inWindow(e) && platformForUrl(e.meetingLink) === platform
+    );
+    return candidates.length === 1 && platform === 'ms-teams' ? this.eventKey(candidates[0]) : null;
   }
 
-  /**
-   * Pull the meeting identifier out of a join URL, so a calendar link and the
-   * actual tab URL match despite differing query strings.
-   */
   static extractMeetingCode(url) {
-    if (!url) return null;
-    const str = String(url);
-
-    // Google Meet: /abc-defg-hij
-    const meet = str.match(/meet\.google\.com\/([a-z]{3,}-[a-z]{3,}-[a-z]{3,})/i);
-    if (meet) return `meet:${meet[1].toLowerCase()}`;
-
-    // Zoom: /j/<id>, /wc/<id>/join
-    const zoom = str.match(/zoom\.(?:us|com)\/(?:j|wc|s)\/(\d{9,})/i);
-    if (zoom) return `zoom:${zoom[1]}`;
-
-    // Teams: the meetup-join thread id
-    const teams = str.match(/19(?:%3a|:)meeting_([A-Za-z0-9-]+)/i);
-    if (teams) return `teams:${teams[1].toLowerCase()}`;
-
-    return null;
+    return extractMeetingCode(url);
   }
 
   /** Same normalisation the reminder alarms use, so keys line up. */
   static eventKey(event) {
-    const start = new Date(event.startTime);
-    const rounded = Math.floor(start.getTime() / 60000) * 60000;
-    const title = (event.title || '').toLowerCase().trim().replace(/\s+/g, '-');
-    return `meeting_${title}_${rounded}`;
+    return meetingKeyFor(event);
   }
 
   /** Find the stored event a meetingKey refers to, if any. */
@@ -659,7 +625,9 @@ export class RecapController {
     const consent = await this.getConsent();
     const consentState = {
       meetingKey,
-      approved: consent.mode === 'always' || !!consent.approved?.[meetingKey],
+      approved:
+        !!consent.approved?.[meetingKey] ||
+        (consent.mode === 'always' && !consent.dismissed?.[meetingKey]),
       dismissed: !!consent.dismissed?.[meetingKey],
       standing: consent.mode === 'always',
     };
@@ -706,7 +674,11 @@ export class RecapController {
       tabs = [];
     }
 
-    const hasWebTab = tabs.some(t => code && this.extractMeetingCode(t.url) === code);
+    let hasWebTab = tabs.some(t => code && this.extractMeetingCode(t.url) === code);
+    if (!hasWebTab && isTeams) {
+      const keys = await Promise.all(tabs.map(t => this.resolveMeetingKey(t.url, 'ms-teams')));
+      hasWebTab = keys.includes(meetingKey);
+    }
     return hasWebTab
       ? { capturable: true, reason: 'web_client_open', platformLabel: label, ...consentState }
       : { capturable: false, reason: 'desktop_app', platformLabel: label, ...consentState };

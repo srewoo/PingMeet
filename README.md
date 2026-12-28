@@ -2,7 +2,7 @@
 
 **Never miss a meeting again!**
 
-PingMeet is a Chrome Extension that monitors your Google Calendar and alerts you 2 minutes before meetings start with multiple attention-grabbing mechanisms.
+PingMeet is a Chrome Extension that monitors your Google Calendar and alerts you shortly before meetings start (2 minutes by default) with multiple attention-grabbing mechanisms.
 
 ## ✨ Features
 
@@ -73,9 +73,12 @@ PingMeet supports two ways to read your calendar:
 
 Security properties in both modes:
 
-- **No Data Collection** - Everything stays local on your device
-- **No External Servers** - PingMeet talks only to Google/Microsoft APIs; there
-  is no PingMeet backend
+- **No PingMeet backend** - The extension talks to Google and Microsoft, and to
+  nothing else unless you add an AI provider
+- **AI is optional and uses your key** - With a provider saved, meeting titles and
+  times (schedule notes) and the captions of calls you approve (action items) go
+  from your browser to that provider. The key is stored unencrypted in this
+  Chrome profile, so use one with a spending limit
 - **Tokens stored securely** - Access tokens live in `chrome.storage.session`
   (in-memory, wiped on browser close) and never touch disk; only the refresh
   token and metadata persist locally so you stay signed in across restarts
@@ -112,6 +115,8 @@ PingMeet/
 │   ├── popup/                 # Extension popup UI
 │   ├── reminder/              # Countdown window
 │   ├── offscreen/             # Audio playback
+│   ├── report/                # Weekly report page
+│   ├── ui/                    # Design tokens, hero scene, DOM helpers (see DESIGN.md)
 │   └── utils/                 # Shared utilities
 ├── assets/                    # Icons and sounds
 └── test/                      # Test files
@@ -147,7 +152,7 @@ MIT License - feel free to use this project however you'd like!
 **Meeting not detected?**
 - Ensure meeting has a clear start time
 - Try refreshing the calendar tab
-- Check that the meeting is within the next 24 hours
+- Check that the meeting is within the next 36 hours
 - For Outlook: Make sure you're on the calendar view (not mail)
 
 ## 🙏 Acknowledgments

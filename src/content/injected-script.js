@@ -43,6 +43,11 @@ const logger = (() => {
 (function () {
   'use strict';
 
+  // The content script only listens to messages carrying the token it handed us.
+  const channel = document.currentScript?.dataset.channel;
+  if (!channel) return;
+  const post = message => window.postMessage({ ...message, channel }, window.location.origin);
+
   logger.debug('Injected script running in page context (Enhanced v2)');
 
   // ============================================
@@ -50,58 +55,31 @@ const logger = (() => {
   // ============================================
   const originalFetch = window.fetch;
 
+  /** Read a copy in the background; the page gets its response immediately. */
+  function relay(response, source, url, enhance) {
+    response
+      .clone()
+      .json()
+      .then(data => post({ type: 'PINGMEET_CALENDAR_DATA', source, data: enhance(data), url }))
+      .catch(() => {}); // not JSON
+  }
+
   window.fetch = async function (...args) {
     const response = await originalFetch.apply(this, args);
-
     try {
-      const url = args[0]?.toString() || '';
-
-      // Google Calendar API - catch multiple patterns
+      const url = args[0]?.url || String(args[0] || '');
       if (
         (url.includes('calendar.google.com') || url.includes('googleapis.com/calendar')) &&
-        (url.includes('/events') || url.includes('calendarList'))
+        url.includes('/events')
       ) {
-        const clone = response.clone();
-        const data = await clone.json().catch(() => null);
-
-        if (data) {
-          logger.debug('Intercepted Google Calendar API:', url);
-          const enhancedData = enhanceGoogleCalendarData(data);
-          window.postMessage(
-            {
-              type: 'PINGMEET_CALENDAR_DATA',
-              source: 'google',
-              data: enhancedData,
-              url: url,
-            },
-            '*'
-          );
-        }
+        relay(response, 'google', url, enhanceGoogleCalendarData);
       }
-
-      // Microsoft Graph API (Outlook)
       if (url.includes('graph.microsoft.com') && url.includes('/events')) {
-        const clone = response.clone();
-        const data = await clone.json().catch(() => null);
-
-        if (data) {
-          logger.debug('Intercepted Outlook API:', url);
-          const enhancedData = enhanceOutlookData(data);
-          window.postMessage(
-            {
-              type: 'PINGMEET_CALENDAR_DATA',
-              source: 'outlook',
-              data: enhancedData,
-              url: url,
-            },
-            '*'
-          );
-        }
+        relay(response, 'outlook', url, enhanceOutlookData);
       }
     } catch (e) {
-      // Silently fail - don't break the page
+      // Never break the page.
     }
-
     return response;
   };
 
@@ -131,16 +109,13 @@ const logger = (() => {
           if (data) {
             logger.debug('Intercepted Google Calendar XHR:', url);
             const enhancedData = enhanceGoogleCalendarData(data);
-            window.postMessage(
-              {
-                type: 'PINGMEET_CALENDAR_DATA',
-                source: 'google',
-                data: enhancedData,
-                url: url,
-                method: 'xhr',
-              },
-              '*'
-            );
+            post({
+              type: 'PINGMEET_CALENDAR_DATA',
+              source: 'google',
+              data: enhancedData,
+              url: url,
+              method: 'xhr',
+            });
           }
         }
 
@@ -150,16 +125,13 @@ const logger = (() => {
           if (data) {
             logger.debug('Intercepted Outlook XHR:', url);
             const enhancedData = enhanceOutlookData(data);
-            window.postMessage(
-              {
-                type: 'PINGMEET_CALENDAR_DATA',
-                source: 'outlook',
-                data: enhancedData,
-                url: url,
-                method: 'xhr',
-              },
-              '*'
-            );
+            post({
+              type: 'PINGMEET_CALENDAR_DATA',
+              source: 'outlook',
+              data: enhancedData,
+              url: url,
+              method: 'xhr',
+            });
           }
         }
       } catch (e) {
@@ -211,13 +183,10 @@ const logger = (() => {
 
       if (events.length > 0) {
         logger.debug(`Extracted ${events.length} events from React state`);
-        window.postMessage(
-          {
-            type: 'PINGMEET_REACT_STATE',
-            events: events,
-          },
-          '*'
-        );
+        post({
+          type: 'PINGMEET_REACT_STATE',
+          events: events,
+        });
       }
 
       return events;
@@ -333,13 +302,10 @@ const logger = (() => {
 
       if (events.length > 0) {
         logger.debug(`Found ${events.length} events in storage`);
-        window.postMessage(
-          {
-            type: 'PINGMEET_STORAGE_DATA',
-            events: events,
-          },
-          '*'
-        );
+        post({
+          type: 'PINGMEET_STORAGE_DATA',
+          events: events,
+        });
       }
 
       return events;
@@ -542,13 +508,6 @@ const logger = (() => {
 
   // Re-run extraction periodically (every 60 seconds)
   setInterval(runExtractionMethods, 60000);
-
-  // Listen for manual extraction requests
-  window.addEventListener('message', event => {
-    if (event.data?.type === 'PINGMEET_REQUEST_EXTRACTION') {
-      runExtractionMethods();
-    }
-  });
 
   logger.debug('Enhanced injection complete - Fetch, XHR, React, Storage interception active');
 })();

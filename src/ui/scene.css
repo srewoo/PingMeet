@@ -1,0 +1,121 @@
+/*
+ * The hero: sky, sun, ground, and one glass panel.
+ *
+ * --sun runs from 1 (an hour or more away) to 0 (starting now). scene.js sets it
+ * along with data-light, so the picture is a reading of the clock.
+ */
+
+.scene {
+  --sky-top: #1b4576;
+  --sky-mid: #2a639c;
+  --sky-low: #7fb0d6;
+  --sun: 1;
+  --glass: 15 27 45;
+
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: linear-gradient(var(--sky-top), var(--sky-mid) 48%, var(--sky-low));
+  color: #ffffff;
+}
+
+.scene[data-light='late'] {
+  --sky-top: #1c3a63;
+  --sky-mid: #44597a;
+  --sky-low: #e09a5c;
+}
+
+.scene[data-light='dusk'] {
+  --sky-top: #30262b;
+  --sky-mid: #74392c;
+  --sky-low: #e8763a;
+  /* Navy over amber light turns olive; a warm tint keeps it amber. */
+  --glass: 46 26 24;
+}
+
+.scene :focus-visible {
+  outline-color: #ffffff;
+}
+
+/* Kept to the right, clear of the number, so text never sits on the bright part. */
+.scene-sun {
+  position: absolute;
+  z-index: -2;
+  right: var(--s4);
+  top: calc(var(--s6) + var(--s1) + (1 - var(--sun)) * 136px);
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: #ffe3b0;
+  box-shadow: 0 0 72px 24px rgb(255 196 107 / 50%);
+  transition: top 800ms ease-out;
+}
+
+.scene[data-light='dusk'] .scene-sun {
+  background: #ffb84d;
+}
+
+/* The horizon the sun drops behind */
+.scene::after {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  right: -20%;
+  bottom: -72px;
+  left: -20%;
+  height: 144px;
+  border-radius: 50% 50% 0 0 / 40% 40% 0 0;
+  background: #0f1b2d;
+}
+
+.countdown-label {
+  font: var(--type-strong);
+}
+
+.countdown {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-half);
+  font: var(--type-display);
+  letter-spacing: -0.03em;
+}
+
+.countdown-unit {
+  margin-right: var(--s1);
+  font: var(--type-title);
+  letter-spacing: 0;
+}
+
+/* The only glass on screen: it lifts the meeting off the scene behind it. */
+.glass {
+  padding: var(--s2);
+  border: 1px solid rgb(255 255 255 / 24%);
+  border-radius: var(--radius-panel);
+  background: rgb(var(--glass) / 64%);
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+  box-shadow: 0 8px 24px rgb(8 16 28 / 32%);
+}
+
+.glass-title {
+  font: var(--type-title);
+  overflow-wrap: anywhere;
+}
+
+.glass .muted {
+  color: #dbe4f0;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass {
+    background: #0f1b2d;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scene-sun {
+    transition: none;
+  }
+}

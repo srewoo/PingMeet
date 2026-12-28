@@ -11,8 +11,8 @@ import { LLMClient } from './llm-client.js';
 
 export class AIInsights {
   /**
-   * AI insights are a BETA feature. Gated behind settings.aiInsightsEnabled
-   * (default false). When disabled, all AI calls short-circuit and the popup
+   * AI insights are opt-in via settings.aiInsightsEnabled, switched on when the
+   * user saves a key and togglable beside it. When disabled, all AI calls short-circuit and the popup
    * falls back to local heuristic insights.
    */
   static async isEnabled() {
@@ -24,11 +24,14 @@ export class AIInsights {
     }
   }
 
-  static API_ENDPOINTS = {
-    openai: 'https://api.openai.com/v1/chat/completions',
-    anthropic: 'https://api.anthropic.com/v1/messages',
-    google: 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
-  };
+  static SYSTEM_PROMPT = [
+    "You are a productivity assistant analyzing meeting schedules. Provide brief, actionable insights about the user's meetings.",
+    'Focus on: meeting load, potential conflicts, gaps for focus time, and patterns. Keep each insight to 1-2 sentences.',
+    '',
+    'Return ONLY a valid JSON array (no markdown, no code blocks):',
+    '[{"type": "warning", "text": "insight text here"}]',
+    'type must be one of: warning, suggestion, info',
+  ].join('\n');
 
   /**
    * Save AI configuration to local storage
@@ -84,17 +87,15 @@ export class AIInsights {
       // Prepare meeting data for AI analysis
       const meetingsSummary = this.prepareMeetingsSummary(events);
 
-      // Call appropriate API based on provider
-      let insights;
-      if (config.provider === 'openai' || config.provider === 'custom') {
-        insights = await this.callOpenAIAPI(config, meetingsSummary);
-      } else if (config.provider === 'anthropic') {
-        insights = await this.callAnthropicAPI(config, meetingsSummary);
-      } else if (config.provider === 'google') {
-        insights = await this.callGoogleAPI(config, meetingsSummary);
-      } else {
-        return { success: false, error: 'Unsupported provider' };
-      }
+      const result = await LLMClient.complete({
+        system: this.SYSTEM_PROMPT,
+        user: `Analyze these meetings for today and provide insights:\n${meetingsSummary}`,
+        // Reasoning models spend this budget on thinking before they answer.
+        maxTokens: LLMClient.isReasoningModel(config.model) ? 2000 : 600,
+        temperature: config.temperature ?? 0.7,
+      });
+      if (!result.success) return { success: false, error: result.error };
+      const insights = this.parseInsights(result.text);
 
       // Cache the results
       await this.cacheInsights(insights);
@@ -104,178 +105,6 @@ export class AIInsights {
       logger.error('AI insights error', error);
       return { success: false, error: error.message };
     }
-  }
-
-  /**
-   * Call OpenAI-compatible API
-   */
-  static async callOpenAIAPI(config, meetingsSummary) {
-    const endpoint = config.customEndpoint || this.API_ENDPOINTS.openai;
-    const requestBody = {
-      model: config.model,
-      messages: [
-        {
-          role: 'system',
-          content: `You are a productivity assistant analyzing meeting schedules. Provide brief, actionable insights about the user's meetings. Focus on: meeting load, potential conflicts, gaps for focus time, and patterns. Keep each insight to 1-2 sentences.
-
-IMPORTANT: Return ONLY a valid JSON array (no markdown, no code blocks). Format:
-[
-  {"type": "warning", "text": "insight text here"},
-  {"type": "suggestion", "text": "insight text here"},
-  {"type": "info", "text": "insight text here"}
-]
-
-Type must be one of: warning, suggestion, info`,
-        },
-        {
-          role: 'user',
-          content: `Analyze these meetings for today and provide insights:\n${meetingsSummary}`,
-        },
-      ],
-    };
-
-    // Reasoning models (o-series, gpt-5) renamed max_tokens and reject a
-    // custom temperature. LLMClient owns that rule — don't fork it here.
-    const reasoning = LLMClient.isReasoningModel(config.model);
-    requestBody[reasoning ? 'max_completion_tokens' : 'max_tokens'] = 300;
-
-    if (!reasoning && config.temperature !== undefined) {
-      requestBody.temperature = config.temperature;
-    }
-
-    // Try to use JSON mode if supported (GPT-4o, GPT-4-turbo)
-    if (config.model.includes('gpt-4') && !reasoning) {
-      requestBody.response_format = { type: 'json_object' };
-      // Modify prompt to ensure it asks for JSON object
-      requestBody.messages[1].content = `Analyze these meetings for today and provide insights. Return a JSON object with an "insights" array:\n${meetingsSummary}`;
-    }
-
-    let response = await LLMClient.postOpenAI(endpoint, config.apiKey, requestBody);
-
-    if (!response.ok) {
-      const message = await LLMClient.readError(response);
-      // The API names the token parameter it wants; honour it once.
-      if (!LLMClient.adaptUnsupportedParams(requestBody, message)) throw new Error(message);
-      response = await LLMClient.postOpenAI(endpoint, config.apiKey, requestBody);
-      if (!response.ok) throw new Error(await LLMClient.readError(response));
-    }
-
-    const data = await response.json();
-    const content = data.choices[0]?.message?.content;
-
-    logger.debug('OpenAI raw response:', content);
-
-    // If using JSON mode, content will be a JSON object with "insights" key
-    let insights;
-    if (config.model.includes('gpt-4') && !reasoning) {
-      try {
-        const jsonObj = JSON.parse(content);
-        insights = jsonObj.insights || jsonObj;
-      } catch (e) {
-        insights = this.parseInsights(content);
-      }
-    } else {
-      insights = this.parseInsights(content);
-    }
-
-    logger.debug('Parsed insights:', insights);
-
-    return Array.isArray(insights) ? insights : this.parseInsights(content);
-  }
-
-  /**
-   * Call Anthropic API
-   */
-  static async callAnthropicAPI(config, meetingsSummary) {
-    const response = await fetch(this.API_ENDPOINTS.anthropic, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': config.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: config.model,
-        max_tokens: 300,
-        temperature: config.temperature || 0.7,
-        messages: [
-          {
-            role: 'user',
-            content: `You are a productivity assistant analyzing meeting schedules. Provide brief, actionable insights about the user's meetings. Focus on: meeting load, potential conflicts, gaps for focus time, and patterns. Keep each insight to 1-2 sentences.
-
-IMPORTANT: Return ONLY a valid JSON array (no markdown, no code blocks). Format:
-[
-  {"type": "warning", "text": "insight text here"},
-  {"type": "suggestion", "text": "insight text here"},
-  {"type": "info", "text": "insight text here"}
-]
-
-Type must be one of: warning, suggestion, info
-
-Analyze these meetings for today and provide insights:\n${meetingsSummary}`,
-          },
-        ],
-      }),
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error?.message || 'API error');
-    }
-
-    const data = await response.json();
-    const content = data.content[0]?.text;
-
-    return this.parseInsights(content);
-  }
-
-  /**
-   * Call Google Gemini API
-   */
-  static async callGoogleAPI(config, meetingsSummary) {
-    const endpoint = this.API_ENDPOINTS.google.replace('{model}', config.model);
-    const response = await fetch(`${endpoint}?key=${config.apiKey}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              {
-                text: `You are a productivity assistant analyzing meeting schedules. Provide brief, actionable insights about the user's meetings. Focus on: meeting load, potential conflicts, gaps for focus time, and patterns. Keep each insight to 1-2 sentences.
-
-IMPORTANT: Return ONLY a valid JSON array (no markdown, no code blocks). Format:
-[
-  {"type": "warning", "text": "insight text here"},
-  {"type": "suggestion", "text": "insight text here"},
-  {"type": "info", "text": "insight text here"}
-]
-
-Type must be one of: warning, suggestion, info
-
-Analyze these meetings for today and provide insights:\n${meetingsSummary}`,
-              },
-            ],
-          },
-        ],
-        generationConfig: {
-          temperature: config.temperature || 0.7,
-          maxOutputTokens: 300,
-        },
-      }),
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error?.message || 'API error');
-    }
-
-    const data = await response.json();
-    const content = data.candidates[0]?.content?.parts[0]?.text;
-
-    return this.parseInsights(content);
   }
 
   /**

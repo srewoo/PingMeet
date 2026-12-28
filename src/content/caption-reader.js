@@ -40,11 +40,18 @@
   /** Poll interval for the caption root appearing (user turns CC on late). */
   const ROOT_POLL_MS = 5_000;
 
+  /** How often to re-ask on a page that isn't a call yet. */
+  const RECHECK_MS = 60_000;
+
+  /** Lines kept while the service worker is unreachable. */
+  const MAX_PENDING = 2_000;
+
   const state = {
     enabled: false, // set only after the SW confirms opt-in
     meetingKey: null,
     observer: null,
-    // key -> { text, speaker, lastChanged, emitted }
+    url: location.href,
+    // key -> { text, speaker, lastChanged, sentText }
     lines: new Map(),
     pending: [], // finalised lines awaiting flush
     flushTimer: null,
@@ -90,26 +97,26 @@
     // Captions may be switched on after the meeting starts, and the caption
     // container is recreated when toggled — so keep looking for it.
     state.pollTimer = setInterval(attachObserver, ROOT_POLL_MS);
-
-    console.log('PingMeet: caption capture active');
   }
 
-  function stop() {
+  /** @returns {Promise<void>} once the last lines have been delivered */
+  async function stop() {
     if (!state.enabled) return;
+    scan(); // changes the observer hasn't reported yet
     state.enabled = false;
-
-    // Finalise anything still in flight before tearing down, so the last few
-    // sentences — usually where the commitments are — are not lost.
-    finaliseAll();
-    flush(true);
 
     state.observer?.disconnect();
     state.observer = null;
+    state.lastRoot = null;
     clearInterval(state.flushTimer);
     clearInterval(state.pollTimer);
     removeIndicator();
 
-    console.log('PingMeet: caption capture stopped');
+    // Commitments cluster at the end of a call, so don't drop the unsettled tail.
+    finaliseAll();
+    await flush(true);
+    state.lines.clear();
+    state.pending = [];
   }
 
   function attachObserver() {
@@ -166,7 +173,7 @@
           text: line.text,
           speaker: line.speaker,
           lastChanged: now,
-          emitted: false,
+          sentText: '',
         });
       } else if (existing.text !== line.text) {
         existing.text = line.text;
@@ -179,38 +186,53 @@
     finaliseSettled(now);
   }
 
-  /** Move lines that have stopped changing into the pending flush buffer. */
-  function finaliseSettled(now = Date.now()) {
-    for (const [key, line] of state.lines) {
-      if (line.emitted) continue;
-      if (now - line.lastChanged < LINE_SETTLE_MS) continue;
-      line.emitted = true;
-      state.pending.push({ speaker: line.speaker || null, text: line.text, at: line.lastChanged });
-      // Keep the key so a late mutation to the same node doesn't re-emit it,
-      // but drop the text to avoid holding the conversation in memory.
-      state.lines.set(key, { ...line, text: '' });
+  /**
+   * Queue the part of a line that hasn't been sent yet.
+   *
+   * Platforms keep appending to one node through a speaker's pauses, so a line
+   * is never finished for good. If earlier words were corrected and the text no
+   * longer lines up, send the whole thing: a repeat beats a gap.
+   */
+  function queueNewText(line) {
+    const alreadySent = line.sentText && line.text.startsWith(line.sentText);
+    const text = (alreadySent ? line.text.slice(line.sentText.length) : line.text).trim();
+    line.sentText = line.text;
+    if (text) {
+      state.pending.push({ speaker: line.speaker || null, text, at: line.lastChanged });
     }
   }
 
-  /** Force-finalise everything, ignoring the settle window. Used on teardown. */
-  function finaliseAll() {
-    for (const [, line] of state.lines) {
-      if (line.emitted || !line.text) continue;
-      line.emitted = true;
-      state.pending.push({ speaker: line.speaker || null, text: line.text, at: line.lastChanged });
+  /** Queue lines that have stopped changing for now. */
+  function finaliseSettled(now = Date.now()) {
+    for (const line of state.lines.values()) {
+      if (line.text === line.sentText) continue;
+      if (now - line.lastChanged >= LINE_SETTLE_MS) queueNewText(line);
     }
+  }
+
+  /** Queue everything, ignoring the settle window. Used on teardown. */
+  function finaliseAll() {
+    for (const line of state.lines.values()) {
+      if (line.text !== line.sentText) queueNewText(line);
+    }
+  }
+
+  /** Forget nodes the page has removed, so a long call doesn't pile up. */
+  function pruneLines() {
+    if (state.lines.size < 500) return;
+    const settled = [...state.lines].filter(([, line]) => line.text === line.sentText);
+    for (const [key] of settled.slice(0, state.lines.size - 250)) state.lines.delete(key);
   }
 
   /** Send buffered lines to the service worker. */
   async function flush(final = false) {
     finaliseSettled();
-    if (state.pending.length === 0 && !final) return;
-
+    pruneLines();
     const batch = state.pending.splice(0, state.pending.length);
     if (batch.length === 0) return;
 
     try {
-      await chrome.runtime.sendMessage({
+      const reply = await chrome.runtime.sendMessage({
         type: 'CAPTION_SEGMENTS',
         meetingKey: state.meetingKey,
         platform: adapter.platform,
@@ -218,9 +240,16 @@
         segments: batch,
         final,
       });
+      // Permission is gone: the pill must not keep claiming to read captions.
+      if (reply?.revoked) await stop();
     } catch (error) {
+      if (!chrome.runtime?.id) {
+        // The extension was updated under this page; nobody is listening.
+        await stop();
+        return;
+      }
       // Put them back so a sleeping service worker doesn't cost us the lines.
-      state.pending.unshift(...batch);
+      state.pending = [...batch, ...state.pending].slice(-MAX_PENDING);
       console.warn('PingMeet: caption flush failed, will retry', error?.message);
     }
   }
@@ -250,7 +279,7 @@
       'gap:8px',
       'padding:8px 12px',
       'border-radius:999px',
-      'background:rgba(17,24,39,.92)',
+      'background:#14232c',
       'color:#fff',
       'font:500 12px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
       'box-shadow:0 4px 12px rgba(0,0,0,.3)',
@@ -270,14 +299,14 @@
     stopBtn.style.cssText = [
       'all:unset',
       'cursor:pointer',
-      'padding:2px 8px',
+      'padding:8px 12px',
       'border-radius:999px',
       'background:rgba(255,255,255,.16)',
       'color:#fff',
       'font:500 11px/1.4 inherit',
     ].join(';');
     stopBtn.addEventListener('click', async () => {
-      stop();
+      await stop();
       try {
         await chrome.runtime.sendMessage({
           type: 'CAPTURE_STOP_REQUESTED',
@@ -316,12 +345,11 @@
     if (message?.type === 'CAPTURE_START') {
       start(message.meetingKey);
       sendResponse({ started: true });
-      return;
+      return false;
     }
     if (message?.type === 'CAPTURE_STOP') {
-      stop();
-      sendResponse({ stopped: true });
-      return;
+      stop().then(() => sendResponse({ stopped: true }));
+      return true; // answered once the last lines are in
     }
     if (message?.type === 'CAPTURE_STATUS') {
       sendResponse({
@@ -330,8 +358,8 @@
         captionsDetected: !!adapter.findRoot(),
         bufferedLines: state.pending.length,
       });
-      return;
     }
+    return false;
   });
 
   // Flush on the way out — leaving the call is exactly when the tail of the
@@ -344,9 +372,29 @@
   });
 
   // Ask whether we're allowed to run. Nothing is observed before this resolves.
-  requestPermissionState().then(result => {
+  let recheckTimer = null;
+  async function checkPermission() {
+    clearTimeout(recheckTimer);
+    const url = location.href;
+    const result = await requestPermissionState();
+    if (url !== location.href) return checkPermission(); // moved on while asking
     if (result?.allowed && result.meetingKey) {
       start(result.meetingKey);
+    } else if (result?.reason === 'not_in_meeting') {
+      // Teams on the web enters a call without changing its URL.
+      recheckTimer = setTimeout(checkPermission, RECHECK_MS);
     }
-  });
+  }
+  checkPermission();
+
+  // These are single-page apps: moving from one call to the next doesn't reload
+  // this script, and permission for the first says nothing about the second.
+  setInterval(async () => {
+    if (location.href === state.url) return;
+    const wasCall = state.url.split(/[?#]/)[0];
+    state.url = location.href;
+    if (wasCall === state.url.split(/[?#]/)[0]) return; // only the query changed
+    await stop();
+    await checkPermission();
+  }, 1_000);
 })();

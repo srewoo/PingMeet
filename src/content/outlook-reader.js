@@ -1,9 +1,10 @@
-/* global logger */
+/* global logger, PingMeetText, PingMeetReloadNotice */
 // NOTE: no ESM import here. MV3 classic content scripts cannot use
 // `import`, and this repo has no bundler — a top-level import threw
 // "Cannot use import statement outside a module" and stopped this whole
 // file from executing. `logger` is provided as a global by
 // content-logger.js, listed before this file in manifest content_scripts.
+// event-text.js and reload-notice.js provide PingMeetText and PingMeetReloadNotice.
 /**
  * Content Script - Reads calendar events from Outlook Calendar DOM
  * Runs on outlook.office.com and outlook.live.com
@@ -18,9 +19,6 @@
  * 7. Enhanced Regex Patterns (this file)
  */
 
-// Immediate log to confirm script is loaded by Chrome
-console.log('🔔 PingMeet: Outlook Calendar content script loaded (Enhanced v2)');
-
 class OutlookReader {
   constructor() {
     this.observer = null;
@@ -28,7 +26,6 @@ class OutlookReader {
     this.lastEvents = [];
     this.isInitialized = false;
     this.readInterval = null;
-    this.reloadNotificationShown = false;
     this.contextInvalidated = false;
     this.healthCheckInterval = null;
     this.eventDetailsCache = new Map();
@@ -80,33 +77,19 @@ class OutlookReader {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message.type === 'TRIGGER_DOM_SYNC') {
         logger.debug('Received DOM sync trigger from background');
-        this.readEvents();
+        this.readEvents(true);
         sendResponse({ success: true });
       }
       return true;
     });
 
-    // Inject script into page's main world for fetch interception
-    this.injectPageScript();
-
-    // Listen for messages from injected script (multiple message types)
+    const channel = PingMeetText.injectPageScript();
     window.addEventListener('message', event => {
-      // Standard API data (Fetch/XHR)
-      if (event.data?.type === 'PINGMEET_CALENDAR_DATA' && event.data?.source === 'outlook') {
-        logger.debug('Received Outlook calendar data from page context');
-        this.handleApiData(event.data.data);
-      }
-
-      // React state extraction data
-      if (event.data?.type === 'PINGMEET_REACT_STATE') {
-        logger.debug('Received React state data');
-        this.handleReactStateData(event.data.events);
-      }
-
-      // LocalStorage/SessionStorage data
-      if (event.data?.type === 'PINGMEET_STORAGE_DATA') {
-        logger.debug('Received storage data');
-        this.handleStorageData(event.data.events);
+      if (!PingMeetText.isFromOurPageScript(event, channel)) return;
+      const { type, source, data, events } = event.data;
+      if (type === 'PINGMEET_CALENDAR_DATA' && source === 'outlook') this.handleApiData(data);
+      if (type === 'PINGMEET_REACT_STATE' || type === 'PINGMEET_STORAGE_DATA') {
+        this.mergeAndSend(PingMeetText.sanitizePageEvents(events, 'outlook-dom'));
       }
     });
 
@@ -121,34 +104,10 @@ class OutlookReader {
     });
   }
 
-  /**
-   * Handle React state data from injected script
-   */
-  handleReactStateData(events) {
-    if (this.contextInvalidated || !this.isContextValid()) return;
-
-    if (events && events.length > 0) {
-      logger.debug(`Processing ${events.length} events from React state`);
-      const mergedEvents = this.mergeEventSources(this.lastEvents, events);
-      if (mergedEvents.length > 0) {
-        this.sendToBackground(mergedEvents);
-      }
-    }
-  }
-
-  /**
-   * Handle storage data from injected script
-   */
-  handleStorageData(events) {
-    if (this.contextInvalidated || !this.isContextValid()) return;
-
-    if (events && events.length > 0) {
-      logger.debug(`Processing ${events.length} events from storage`);
-      const mergedEvents = this.mergeEventSources(this.lastEvents, events);
-      if (mergedEvents.length > 0) {
-        this.sendToBackground(mergedEvents);
-      }
-    }
+  /** Add to what the page shows; on their own these batches are only partial. */
+  mergeAndSend(events) {
+    if (this.contextInvalidated || !this.isContextValid() || !events.length) return;
+    this.sendToBackground(this.mergeEventSources(this.lastEvents, events));
   }
 
   /**
@@ -158,12 +117,12 @@ class OutlookReader {
     const eventMap = new Map();
 
     existing.forEach(e => {
-      const key = e.id || `${e.title}-${e.startTime}`;
+      const key = `${e.title}|${e.startTime}`;
       eventMap.set(key, e);
     });
 
     newEvents.forEach(e => {
-      const key = e.id || `${e.title}-${e.startTime}`;
+      const key = `${e.title}|${e.startTime}`;
       if (eventMap.has(key)) {
         const existing = eventMap.get(key);
         eventMap.set(key, this.mergeEventData(existing, e));
@@ -216,23 +175,6 @@ class OutlookReader {
   }
 
   /**
-   * Inject script into page's main world
-   */
-  injectPageScript() {
-    try {
-      const script = document.createElement('script');
-      script.src = chrome.runtime.getURL('src/content/injected-script.js');
-      script.onload = function () {
-        this.remove();
-      };
-      (document.head || document.documentElement).appendChild(script);
-      logger.debug('Injected page script for Outlook API interception');
-    } catch (e) {
-      logger.warn('Could not inject page script', e);
-    }
-  }
-
-  /**
    * Handle API data from injected script
    */
   handleApiData(data) {
@@ -245,11 +187,7 @@ class OutlookReader {
     }
 
     if (data?.value && Array.isArray(data.value)) {
-      const events = this.parseApiEvents(data.value);
-      if (events.length > 0) {
-        logger.debug(`Parsed ${events.length} Outlook events from API`);
-        this.sendToBackground(events);
-      }
+      this.mergeAndSend(this.parseApiEvents(data.value));
     }
   }
 
@@ -285,7 +223,7 @@ class OutlookReader {
   /**
    * Read events from Outlook DOM
    */
-  readEvents() {
+  readEvents(force = false) {
     // Early exit if context is invalidated
     if (this.contextInvalidated || !this.isContextValid()) {
       if (!this.contextInvalidated) {
@@ -297,45 +235,30 @@ class OutlookReader {
     const events = [];
 
     try {
-      // Strategy 1: Event items with data-event-id
-      const eventElements = document.querySelectorAll('[data-event-id], [data-eventid]');
-      logger.debug(`Found ${eventElements.length} Outlook event elements`);
-
-      eventElements.forEach(el => {
-        const event = this.parseEventElement(el);
+      const selectors = [
+        '[data-event-id]',
+        '[data-eventid]',
+        '[role="listitem"][aria-label]',
+        '[role="button"][aria-label*=":"]',
+      ];
+      for (const el of document.querySelectorAll(selectors.join(','))) {
+        const event = this.parseElement(el);
         if (event) events.push(event);
-      });
-
-      // Strategy 2: List items with meeting-related aria-labels
-      const listItems = document.querySelectorAll('[role="listitem"]');
-      listItems.forEach(item => {
-        const ariaLabel = item.getAttribute('aria-label') || '';
-        if (
-          ariaLabel.toLowerCase().includes('meeting') ||
-          ariaLabel.toLowerCase().includes('event') ||
-          ariaLabel.match(/\d{1,2}:\d{2}/)
-        ) {
-          const event = this.parseListItem(item);
-          if (event && !events.find(e => e.title === event.title)) {
-            events.push(event);
-          }
-        }
-      });
-
-      // Strategy 3: Calendar event buttons
-      const eventButtons = document.querySelectorAll('[role="button"][aria-label*=":"]');
-      eventButtons.forEach(btn => {
-        const event = this.parseEventButton(btn);
-        if (event && !events.find(e => e.title === event.title)) {
-          events.push(event);
-        }
-      });
+      }
 
       const uniqueEvents = this.deduplicateEvents(events);
       logger.debug(`Total unique Outlook events: ${uniqueEvents.length}`);
 
-      if (uniqueEvents.length > 0 || this.hasChanges(uniqueEvents)) {
+      // Re-reads happen every 30s; only wake the worker when something changed,
+      // or every few minutes so a missed message heals.
+      const signature = JSON.stringify(
+        uniqueEvents.map(e => [e.title, e.startTime, e.endTime, e.meetingLink])
+      );
+      const stale = Date.now() - (this.lastSentAt || 0) > 5 * 60_000;
+      if (uniqueEvents.length > 0 && (force || stale || signature !== this.lastSignature)) {
         this.lastEvents = uniqueEvents;
+        this.lastSignature = signature;
+        this.lastSentAt = Date.now();
         this.sendToBackground(uniqueEvents);
       }
     } catch (error) {
@@ -344,83 +267,26 @@ class OutlookReader {
   }
 
   /**
-   * Parse event element
+   * Outlook spells the full date in each label. Without one there is no telling
+   * which day of the visible week this is, so the event is skipped.
    */
-  parseEventElement(el) {
-    try {
-      const eventId =
+  parseElement(el) {
+    const label = el.getAttribute('aria-label') || el.textContent || '';
+    const when = PingMeetText.parseWhen(label);
+    if (!when) return null;
+    const title = PingMeetText.titleFromLabel(label) || this.extractTitle(el);
+    if (!title || title.length < 2) return null;
+    return {
+      id:
         el.getAttribute('data-event-id') ||
         el.getAttribute('data-eventid') ||
-        `outlook-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-
-      const title = this.extractTitle(el);
-      if (!title) return null;
-
-      const ariaLabel = el.getAttribute('aria-label') || el.textContent || '';
-      const startTime = this.extractTime(ariaLabel);
-      const endTime = startTime
-        ? new Date(new Date(startTime).getTime() + 60 * 60 * 1000).toISOString()
-        : null;
-      const meetingLink = this.extractMeetingLink(el);
-
-      return {
-        id: eventId,
-        title: title,
-        startTime: startTime,
-        endTime: endTime,
-        meetingLink: meetingLink,
-        attendees: [],
-        source: 'outlook-dom',
-      };
-    } catch (error) {
-      return null;
-    }
-  }
-
-  /**
-   * Parse list item
-   */
-  parseListItem(el) {
-    try {
-      const ariaLabel = el.getAttribute('aria-label') || '';
-      const title = ariaLabel.split(',')[0]?.trim() || el.textContent?.trim()?.split('\n')[0];
-      if (!title || title.length < 3) return null;
-
-      const startTime = this.extractTime(ariaLabel || el.textContent);
-
-      return {
-        id: `outlook-list-${title.replace(/\s+/g, '-').toLowerCase()}`,
-        title: title,
-        startTime: startTime,
-        meetingLink: this.extractMeetingLink(el),
-        source: 'outlook-dom',
-      };
-    } catch (error) {
-      return null;
-    }
-  }
-
-  /**
-   * Parse event button
-   */
-  parseEventButton(el) {
-    try {
-      const ariaLabel = el.getAttribute('aria-label') || '';
-      if (!ariaLabel.match(/\d{1,2}:\d{2}/)) return null;
-
-      const title = ariaLabel.split(',')[0]?.trim();
-      if (!title || title.length < 3) return null;
-
-      return {
-        id: `outlook-btn-${title.replace(/\s+/g, '-').toLowerCase()}`,
-        title: title,
-        startTime: this.extractTime(ariaLabel),
-        meetingLink: this.extractMeetingLink(el),
-        source: 'outlook-dom',
-      };
-    } catch (error) {
-      return null;
-    }
+        `outlook-dom-${title}-${when.startTime}`,
+      title,
+      ...when,
+      meetingLink: PingMeetText.meetingLinkIn(el),
+      attendees: [],
+      source: 'outlook-dom',
+    };
   }
 
   /**
@@ -441,80 +307,10 @@ class OutlookReader {
     return title || null;
   }
 
-  /**
-   * Extract time
-   */
-  extractTime(text) {
-    if (!text) return null;
-
-    try {
-      const timeMatch = text.match(/(\d{1,2}):(\d{2})\s*(AM|PM|am|pm)?/);
-      if (!timeMatch) return null;
-
-      let hours = parseInt(timeMatch[1]);
-      const minutes = parseInt(timeMatch[2]);
-      const meridiem = timeMatch[3]?.toUpperCase();
-
-      if (meridiem === 'PM' && hours < 12) hours += 12;
-      if (meridiem === 'AM' && hours === 12) hours = 0;
-
-      const today = new Date();
-      today.setHours(hours, minutes, 0, 0);
-      return today.toISOString();
-    } catch (error) {
-      return null;
-    }
-  }
-
-  /**
-   * Extract meeting link
-   */
-  extractMeetingLink(el) {
-    const html = el.innerHTML || '';
-    const text = el.textContent || '';
-    const combined = html + ' ' + text;
-
-    // Try all known meeting platform patterns
-    const patterns = [
-      /https?:\/\/meet\.google\.com\/[a-z-]+/i,
-      /https?:\/\/([\w-]+\.)?zoom\.(us|com)\/[jw]\/\d+(\?pwd=[A-Za-z0-9]+)?/i,
-      /https?:\/\/teams\.microsoft\.com\/l\/(meetup-join|meeting)[^\s"]*/i,
-      /https?:\/\/([\w-]+\.)?webex\.com\/(meet|join)\/[^\s"]*/i,
-      /https?:\/\/(www\.)?gotomeeting\.com\/join\/\d+/i,
-      /https?:\/\/([\w-]+\.)?slack\.com\/huddle\/[^\s"]*/i,
-      /https?:\/\/discord\.(gg|com)\/[^\s"]*/i,
-      /https?:\/\/join\.skype\.com\/[^\s"]*/i,
-      /https?:\/\/bluejeans\.com\/\d+/i,
-      /https?:\/\/meet\.jit\.si\/[^\s"]*/i,
-    ];
-
-    for (const pattern of patterns) {
-      const match = combined.match(pattern);
-      if (match) return match[0];
-    }
-
-    // Check for anchor tags with any meeting platform domain
-    const platforms = [
-      'meet.google.com',
-      'zoom.us',
-      'zoom.com',
-      'teams.microsoft.com',
-      'webex.com',
-      'gotomeeting.com',
-      'slack.com',
-      'discord.gg',
-      'discord.com',
-      'skype.com',
-      'bluejeans.com',
-      'jit.si',
-    ];
-
-    for (const platform of platforms) {
-      const anchor = el.querySelector(`a[href*="${platform}"]`);
-      if (anchor) return anchor.href;
-    }
-
-    return null;
+  /** Graph sends UTC times without a Z, which Date would read as local. */
+  toIso(dateTime, timeZone) {
+    const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/.test(dateTime);
+    return new Date(!zoned && timeZone === 'UTC' ? `${dateTime}Z` : dateTime).toISOString();
   }
 
   /**
@@ -531,7 +327,7 @@ class OutlookReader {
         if (!startTime) continue;
 
         // Extract timezone and end time
-        const timezone = item.start?.timeZone || item.originalStartTimeZone || null;
+        const timezone = item.start?.timeZone || null;
         const endTime = item.end?.dateTime || null;
 
         // Extract attendees with full details
@@ -569,8 +365,8 @@ class OutlookReader {
         events.push({
           id: item.id,
           title: item.subject,
-          startTime: new Date(startTime).toISOString(),
-          endTime: endTime ? new Date(endTime).toISOString() : null,
+          startTime: this.toIso(startTime, timezone),
+          endTime: endTime ? this.toIso(endTime, timezone) : null,
           timezone: timezone,
           meetingLink: meetingLink,
           attendees: attendees,
@@ -596,7 +392,8 @@ class OutlookReader {
           passcode: additionalInfo.passcode || null,
           pin: additionalInfo.pin || null,
           phoneNumbers: dialIn?.phoneNumbers || [],
-          source: 'outlook-api',
+          // Read from the page, not from a connected account.
+          source: 'outlook-dom',
         });
       } catch (error) {
         continue;
@@ -819,7 +616,7 @@ class OutlookReader {
       // Scrape description
       const bodyEl = dialog.querySelector('[data-body]') || dialog.querySelector('.event-body');
       if (bodyEl) {
-        details.description = bodyEl.innerHTML;
+        details.description = bodyEl.textContent.trim();
       }
 
       // Scrape location
@@ -889,34 +686,15 @@ class OutlookReader {
    * Deduplicate events
    */
   deduplicateEvents(events) {
+    // One event is found by several selectors under different ids, so identity
+    // is title plus start. Two "1:1"s at different times both survive.
     const seen = new Map();
-
     for (const event of events) {
-      const key = event.id || `${event.title}-${event.startTime}`;
-      if (!seen.has(key)) {
-        seen.set(key, event);
-      } else if (event.source === 'outlook-api') {
-        seen.set(key, event);
-      }
+      const key = `${event.title}|${event.startTime}`;
+      const prior = seen.get(key);
+      if (!prior || (!prior.meetingLink && event.meetingLink)) seen.set(key, event);
     }
-
     return Array.from(seen.values());
-  }
-
-  /**
-   * Check if changed
-   */
-  hasChanges(newEvents) {
-    if (newEvents.length !== this.lastEvents.length) return true;
-    const oldIds = this.lastEvents
-      .map(e => e.id)
-      .sort()
-      .join(',');
-    const newIds = newEvents
-      .map(e => e.id)
-      .sort()
-      .join(',');
-    return oldIds !== newIds;
   }
 
   /**
@@ -1023,114 +801,7 @@ class OutlookReader {
     this.isInitialized = false;
 
     // Show a subtle notification to user
-    this.showReloadNotification();
-  }
-
-  /**
-   * Show a notification that page needs refresh
-   */
-  showReloadNotification() {
-    // Only show once
-    if (this.reloadNotificationShown) return;
-    this.reloadNotificationShown = true;
-
-    const notification = document.createElement('div');
-    notification.id = 'pingmeet-reload-notification';
-    notification.style.cssText = `
-      position: fixed;
-      top: 20px;
-      right: 20px;
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-      color: white;
-      padding: 16px 20px;
-      border-radius: 12px;
-      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
-      z-index: 2147483647;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      font-size: 14px;
-      max-width: 360px;
-      animation: slideIn 0.3s ease-out;
-    `;
-
-    // Add CSS animation
-    const style = document.createElement('style');
-    style.textContent = `
-      @keyframes slideIn {
-        from {
-          transform: translateX(400px);
-          opacity: 0;
-        }
-        to {
-          transform: translateX(0);
-          opacity: 1;
-        }
-      }
-      #pingmeet-reload-notification button {
-        background: rgba(255, 255, 255, 0.2);
-        border: 1px solid rgba(255, 255, 255, 0.3);
-        color: white;
-        padding: 8px 16px;
-        border-radius: 6px;
-        cursor: pointer;
-        font-size: 13px;
-        font-weight: 600;
-        transition: all 0.2s;
-        margin-top: 8px;
-        width: 100%;
-      }
-      #pingmeet-reload-notification button:hover {
-        background: rgba(255, 255, 255, 0.3);
-        transform: scale(1.02);
-      }
-    `;
-    document.head.appendChild(style);
-
-    notification.innerHTML = `
-      <div style="display: flex; align-items: start; gap: 12px;">
-        <span style="font-size: 20px; font-weight: bold; color: #f59e0b;">!</span>
-        <div style="flex: 1;">
-          <div style="font-weight: 700; margin-bottom: 6px; font-size: 15px;">PingMeet Extension Updated</div>
-          <div style="font-size: 12px; opacity: 0.95; line-height: 1.4; margin-bottom: 8px;">
-            The extension has been updated or reloaded. Please refresh this page to continue monitoring your meetings.
-          </div>
-          <button id="pingmeet-reload-btn">Refresh Page Now</button>
-        </div>
-      </div>
-    `;
-
-    // Add to body with safety check
-    if (document.body) {
-      document.body.appendChild(notification);
-    } else {
-      // If body doesn't exist yet, wait for it
-      document.addEventListener('DOMContentLoaded', () => {
-        document.body.appendChild(notification);
-      });
-    }
-
-    // Add click handler to button
-    const reloadBtn = notification.querySelector('#pingmeet-reload-btn');
-    if (reloadBtn) {
-      reloadBtn.onclick = e => {
-        e.stopPropagation();
-        window.location.reload();
-      };
-    }
-
-    // Auto-reload after 30 seconds with countdown
-    let countdown = 30;
-    const countdownInterval = setInterval(() => {
-      countdown--;
-      if (reloadBtn && countdown > 0) {
-        reloadBtn.textContent = `Refresh Page Now (${countdown}s)`;
-      }
-    }, 1000);
-
-    setTimeout(() => {
-      clearInterval(countdownInterval);
-      logger.debug('Auto-reloading page after context invalidation...');
-      window.location.reload();
-    }, 30000);
+    PingMeetReloadNotice();
   }
 }
 

@@ -1,9 +1,10 @@
-/* global logger */
+/* global logger, PingMeetText, PingMeetReloadNotice */
 // NOTE: no ESM import here. MV3 classic content scripts cannot use
 // `import`, and this repo has no bundler — a top-level import threw
 // "Cannot use import statement outside a module" and stopped this whole
 // file from executing. `logger` is provided as a global by
 // content-logger.js, listed before this file in manifest content_scripts.
+// event-text.js and reload-notice.js provide PingMeetText and PingMeetReloadNotice.
 /**
  * Content Script - Reads calendar events from Google Calendar DOM
  * Runs on calendar.google.com pages
@@ -18,9 +19,6 @@
  * 7. Enhanced Regex Patterns (this file)
  */
 
-// Immediate log to confirm script is loaded by Chrome
-console.log('🔔 PingMeet: Google Calendar content script loaded (Enhanced v2)');
-
 class CalendarReader {
   constructor() {
     this.observer = null;
@@ -28,7 +26,6 @@ class CalendarReader {
     this.lastEvents = [];
     this.isInitialized = false;
     this.readInterval = null;
-    this.reloadNotificationShown = false;
     this.contextInvalidated = false;
     this.healthCheckInterval = null;
     this.eventDetailsCache = new Map(); // Cache scraped event details
@@ -80,33 +77,19 @@ class CalendarReader {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message.type === 'TRIGGER_DOM_SYNC') {
         logger.debug('Received DOM sync trigger from background');
-        this.readEvents();
+        this.readEvents(true);
         sendResponse({ success: true });
       }
       return true;
     });
 
-    // Inject script into page's main world for fetch interception
-    this.injectPageScript();
-
-    // Listen for messages from injected script (multiple message types)
+    const channel = PingMeetText.injectPageScript();
     window.addEventListener('message', event => {
-      // Standard API data (Fetch/XHR)
-      if (event.data?.type === 'PINGMEET_CALENDAR_DATA' && event.data?.source === 'google') {
-        logger.debug('Received calendar data from page context');
-        this.handleApiData(event.data.data);
-      }
-
-      // React state extraction data
-      if (event.data?.type === 'PINGMEET_REACT_STATE') {
-        logger.debug('Received React state data');
-        this.handleReactStateData(event.data.events);
-      }
-
-      // LocalStorage/SessionStorage data
-      if (event.data?.type === 'PINGMEET_STORAGE_DATA') {
-        logger.debug('Received storage data');
-        this.handleStorageData(event.data.events);
+      if (!PingMeetText.isFromOurPageScript(event, channel)) return;
+      const { type, source, data, events } = event.data;
+      if (type === 'PINGMEET_CALENDAR_DATA' && source === 'google') this.handleApiData(data);
+      if (type === 'PINGMEET_REACT_STATE' || type === 'PINGMEET_STORAGE_DATA') {
+        this.mergeAndSend(PingMeetText.sanitizePageEvents(events, 'google-dom'));
       }
     });
 
@@ -121,36 +104,10 @@ class CalendarReader {
     });
   }
 
-  /**
-   * Handle React state data from injected script
-   */
-  handleReactStateData(events) {
-    if (this.contextInvalidated || !this.isContextValid()) return;
-
-    if (events && events.length > 0) {
-      logger.debug(`Processing ${events.length} events from React state`);
-      // Merge with existing events, prefer API data
-      const mergedEvents = this.mergeEventSources(this.lastEvents, events);
-      if (mergedEvents.length > 0) {
-        this.sendToBackground(mergedEvents);
-      }
-    }
-  }
-
-  /**
-   * Handle storage data from injected script
-   */
-  handleStorageData(events) {
-    if (this.contextInvalidated || !this.isContextValid()) return;
-
-    if (events && events.length > 0) {
-      logger.debug(`Processing ${events.length} events from storage`);
-      // Merge with existing events
-      const mergedEvents = this.mergeEventSources(this.lastEvents, events);
-      if (mergedEvents.length > 0) {
-        this.sendToBackground(mergedEvents);
-      }
-    }
+  /** Add to what the page shows; on their own these batches are only partial. */
+  mergeAndSend(events) {
+    if (this.contextInvalidated || !this.isContextValid() || !events.length) return;
+    this.sendToBackground(this.mergeEventSources(this.lastEvents, events));
   }
 
   /**
@@ -161,13 +118,13 @@ class CalendarReader {
 
     // Add existing events
     existing.forEach(e => {
-      const key = e.id || `${e.title}-${e.startTime}`;
+      const key = `${e.title}|${e.startTime}`;
       eventMap.set(key, e);
     });
 
     // Merge new events, enriching existing data
     newEvents.forEach(e => {
-      const key = e.id || `${e.title}-${e.startTime}`;
+      const key = `${e.title}|${e.startTime}`;
       if (eventMap.has(key)) {
         // Merge: keep existing data but add missing fields from new
         const existing = eventMap.get(key);
@@ -223,23 +180,6 @@ class CalendarReader {
   }
 
   /**
-   * Inject script into page's main world for fetch interception
-   */
-  injectPageScript() {
-    try {
-      const script = document.createElement('script');
-      script.src = chrome.runtime.getURL('src/content/injected-script.js');
-      script.onload = function () {
-        this.remove();
-      };
-      (document.head || document.documentElement).appendChild(script);
-      logger.debug('Injected page script for API interception');
-    } catch (e) {
-      logger.warn('Could not inject page script', e);
-    }
-  }
-
-  /**
    * Handle API data from injected script
    */
   handleApiData(data) {
@@ -252,11 +192,7 @@ class CalendarReader {
     }
 
     if (data?.items && Array.isArray(data.items)) {
-      const events = this.parseApiEvents(data.items);
-      if (events.length > 0) {
-        logger.debug(`Parsed ${events.length} events from API`);
-        this.sendToBackground(events);
-      }
+      this.mergeAndSend(this.parseApiEvents(data.items));
     }
   }
 
@@ -292,7 +228,7 @@ class CalendarReader {
   /**
    * Read events from the calendar DOM using multiple resilient strategies
    */
-  readEvents() {
+  readEvents(force = false) {
     // Early exit if context is invalidated
     if (this.contextInvalidated || !this.isContextValid()) {
       if (!this.contextInvalidated) {
@@ -304,102 +240,35 @@ class CalendarReader {
     const events = [];
 
     try {
-      // Strategy 1: Read from event chips with data-eventid (most reliable)
-      const eventIdSelectors = ['[data-eventid]', '[data-event-id]', '[data-eid]'];
-
-      for (const selector of eventIdSelectors) {
-        try {
-          const eventElements = document.querySelectorAll(selector);
-          if (eventElements.length > 0) {
-            logger.debug(`Found ${eventElements.length} elements with ${selector}`);
-
-            eventElements.forEach(el => {
-              try {
-                const event = this.parseEventElement(el);
-                if (event) events.push(event);
-              } catch (err) {
-                logger.warn('Failed to parse event element', err);
-              }
-            });
-          }
-        } catch (err) {
-          logger.warn(`Selector ${selector} failed`, err);
-        }
-      }
-
-      // Strategy 2: Read from aria-label patterns (fallback)
-      const ariaSelectors = [
+      // Event chips first, then anything labelled with a time (Schedule view),
+      // then links. Overlap between them is removed below.
+      const selectors = [
+        '[data-eventid]',
+        '[data-event-id]',
         '[role="button"][aria-label*=":"]',
         '[role="link"][aria-label*=":"]',
-        'div[aria-label*=":"][tabindex]',
+        'a[href*="/eventedit/"]',
+        'a[href*="/event?eid="]',
       ];
-
-      for (const selector of ariaSelectors) {
-        try {
-          const ariaEvents = document.querySelectorAll(selector);
-          if (ariaEvents.length > 0) {
-            logger.debug(`Found ${ariaEvents.length} aria-labeled elements with ${selector}`);
-
-            ariaEvents.forEach(el => {
-              try {
-                const event = this.parseAriaEvent(el);
-                if (
-                  event &&
-                  !events.find(e => e.title === event.title && e.startTime === event.startTime)
-                ) {
-                  events.push(event);
-                }
-              } catch (err) {
-                logger.warn('Failed to parse aria event', err);
-              }
-            });
-          }
-        } catch (err) {
-          logger.warn(`Aria selector ${selector} failed`, err);
-        }
-      }
-
-      // Strategy 3: Look for event links (additional fallback)
-      const linkSelectors = ['a[href*="/eventedit/"]', 'a[data-eventid]', 'a[href*="/event?eid="]'];
-
-      for (const selector of linkSelectors) {
-        try {
-          const eventLinks = document.querySelectorAll(selector);
-          if (eventLinks.length > 0) {
-            logger.debug(`Found ${eventLinks.length} event links with ${selector}`);
-
-            eventLinks.forEach(el => {
-              try {
-                const event = this.parseEventLink(el);
-                if (event && !events.find(e => e.id === event.id)) {
-                  events.push(event);
-                }
-              } catch (err) {
-                logger.warn('Failed to parse event link', err);
-              }
-            });
-          }
-        } catch (err) {
-          logger.warn(`Link selector ${selector} failed`, err);
-        }
-      }
-
-      // Strategy 4: Deep scan for any time patterns (last resort)
-      if (events.length === 0) {
-        logger.debug('No events found with standard selectors, trying deep scan...');
-        try {
-          this.deepScanForEvents(events);
-        } catch (err) {
-          logger.warn('Deep scan failed', err);
-        }
+      for (const el of document.querySelectorAll(selectors.join(','))) {
+        const event = this.parseElement(el);
+        if (event) events.push(event);
       }
 
       // Deduplicate and send
       const uniqueEvents = this.deduplicateEvents(events);
       logger.debug(`Total unique events found: ${uniqueEvents.length}`);
 
-      if (uniqueEvents.length > 0 || this.hasChanges(uniqueEvents)) {
+      // Re-reads happen every 30s; only wake the worker when something changed,
+      // or every few minutes so a missed message heals.
+      const signature = JSON.stringify(
+        uniqueEvents.map(e => [e.title, e.startTime, e.endTime, e.meetingLink])
+      );
+      const stale = Date.now() - (this.lastSentAt || 0) > 5 * 60_000;
+      if (uniqueEvents.length > 0 && (force || stale || signature !== this.lastSignature)) {
         this.lastEvents = uniqueEvents;
+        this.lastSignature = signature;
+        this.lastSentAt = Date.now();
         this.sendToBackground(uniqueEvents);
       }
     } catch (error) {
@@ -407,154 +276,27 @@ class CalendarReader {
     }
   }
 
-  /**
-   * Deep scan for events when standard selectors fail
-   * @param {Array} events - Array to push found events into
-   */
-  deepScanForEvents(events) {
-    // Look for any elements containing time patterns
-    const allElements = document.querySelectorAll('div, span, a, button');
-
-    allElements.forEach(el => {
-      try {
-        const text = el.textContent || '';
-        const ariaLabel = el.getAttribute('aria-label') || '';
-        const combined = text + ' ' + ariaLabel;
-
-        // Check if contains a time pattern
-        if (/\d{1,2}:\d{2}\s*(AM|PM|am|pm)?/.test(combined)) {
-          const startTime = this.extractTime(combined);
-          if (startTime) {
-            // Try to extract title
-            const title = this.extractTitle(el) || text.split('\n')[0].trim();
-            if (title && title.length > 2 && title.length < 200) {
-              // Create a deterministic ID from title and startTime to avoid duplicates
-              const hashBase = `${title.toLowerCase().trim()}-${startTime}`;
-              const eventId = `deep-scan-${btoa(hashBase)
-                .replace(/[^a-zA-Z0-9]/g, '')
-                .slice(0, 20)}`;
-
-              const event = {
-                id: eventId,
-                title: title,
-                startTime: startTime,
-                meetingLink: this.extractMeetingLink(el),
-                source: 'google-dom',
-              };
-
-              // Avoid duplicates
-              if (!events.find(e => e.title === event.title && e.startTime === event.startTime)) {
-                events.push(event);
-              }
-            }
-          }
-        }
-      } catch (err) {
-        // Silently skip problematic elements
-      }
-    });
+  /** The day column an event sits in, for labels that name no date. */
+  dayOf(el) {
+    const column = el.closest('[data-datekey]');
+    return column ? PingMeetText.dayFromDateKey(column.getAttribute('data-datekey')) : null;
   }
 
-  /**
-   * Parse event element with data-eventid
-   */
-  parseEventElement(el) {
-    try {
-      const eventId = el.getAttribute('data-eventid');
-      if (!eventId) return null;
-
-      // Get title from various sources
-      const title = this.extractTitle(el);
-      if (!title) return null;
-
-      // Get time from aria-label or content
-      const ariaLabel = el.getAttribute('aria-label') || el.textContent || '';
-      const startTime = this.extractTime(ariaLabel);
-
-      // Try to extract end time (usually 1 hour after start by default)
-      const endTime = startTime
-        ? new Date(new Date(startTime).getTime() + 60 * 60 * 1000).toISOString()
-        : null;
-
-      // Get meeting link
-      const meetingLink = this.extractMeetingLink(el);
-
-      return {
-        id: eventId,
-        title: title,
-        startTime: startTime,
-        endTime: endTime,
-        meetingLink: meetingLink,
-        attendees: [], // DOM parsing doesn't have attendee info, rely on API
-        source: 'google-dom',
-      };
-    } catch (error) {
-      return null;
-    }
-  }
-
-  /**
-   * Parse event from aria-label (Schedule view)
-   */
-  parseAriaEvent(el) {
-    try {
-      const ariaLabel = el.getAttribute('aria-label') || '';
-      if (!ariaLabel || ariaLabel.length < 5) return null;
-
-      // Parse aria-label like "Meeting Title, January 15, 10:30 AM"
-      const parts = ariaLabel.split(',');
-      if (parts.length < 2) return null;
-
-      const title = parts[0].trim();
-      const timeStr = ariaLabel;
-      const startTime = this.extractTime(timeStr);
-
-      if (!startTime) return null;
-
-      const endTime = startTime
-        ? new Date(new Date(startTime).getTime() + 60 * 60 * 1000).toISOString()
-        : null;
-
-      return {
-        id: `aria-${title.replace(/\s+/g, '-').toLowerCase()}-${Date.now()}`,
-        title: title,
-        startTime: startTime,
-        endTime: endTime,
-        meetingLink: this.extractMeetingLink(el),
-        attendees: [],
-        source: 'google-dom',
-      };
-    } catch (error) {
-      return null;
-    }
-  }
-
-  /**
-   * Parse event from link element
-   */
-  parseEventLink(el) {
-    try {
-      const eventId =
-        el.getAttribute('data-eventid') ||
-        el.href?.match(/eventedit\/([^?]+)/)?.[1] ||
-        `link-${Date.now()}`;
-
-      const title = this.extractTitle(el);
-      if (!title) return null;
-
-      const ariaLabel = el.getAttribute('aria-label') || el.textContent || '';
-      const startTime = this.extractTime(ariaLabel);
-
-      return {
-        id: eventId,
-        title: title,
-        startTime: startTime,
-        meetingLink: this.extractMeetingLink(el),
-        source: 'google-dom',
-      };
-    } catch (error) {
-      return null;
-    }
+  /** @returns {Object|null} null when the element has no readable date and time */
+  parseElement(el) {
+    const label = el.getAttribute('aria-label') || el.textContent || '';
+    const when = PingMeetText.parseWhen(label, { day: this.dayOf(el) });
+    if (!when) return null;
+    const title = PingMeetText.titleFromLabel(label) || this.extractTitle(el);
+    if (!title || title.length < 2) return null;
+    return {
+      id: el.getAttribute('data-eventid') || `google-dom-${title}-${when.startTime}`,
+      title,
+      ...when,
+      meetingLink: PingMeetText.meetingLinkIn(el),
+      attendees: [],
+      source: 'google-dom',
+    };
   }
 
   /**
@@ -582,285 +324,6 @@ class CalendarReader {
   }
 
   /**
-   * Extract time from text with multi-language and format support
-   */
-  extractTime(text) {
-    if (!text) return null;
-
-    try {
-      // Match various time patterns
-      // Patterns: "10:30 AM", "2:45 PM", "14:30", "10h30", "10.30"
-      const timePatterns = [
-        /(\d{1,2}):(\d{2})\s*(AM|PM|am|pm)/, // 12-hour with meridiem
-        /(\d{1,2}):(\d{2})/, // 24-hour or 12-hour without meridiem
-        /(\d{1,2})h(\d{2})/i, // French format (10h30)
-        /(\d{1,2})\.(\d{2})/, // Dot separator (10.30)
-      ];
-
-      let timeMatch = null;
-      for (const pattern of timePatterns) {
-        timeMatch = text.match(pattern);
-        if (timeMatch) break;
-      }
-
-      if (!timeMatch) return null;
-
-      let hours = parseInt(timeMatch[1]);
-      const minutes = parseInt(timeMatch[2]);
-      const meridiem = timeMatch[3]?.toUpperCase();
-
-      // Convert to 24-hour
-      if (meridiem === 'PM' && hours < 12) hours += 12;
-      if (meridiem === 'AM' && hours === 12) hours = 0;
-
-      // Try to extract date with multi-language support
-      const today = new Date();
-      let eventDate = null;
-
-      // Multi-language month names
-      const monthNames = {
-        en: [
-          'january',
-          'february',
-          'march',
-          'april',
-          'may',
-          'june',
-          'july',
-          'august',
-          'september',
-          'october',
-          'november',
-          'december',
-        ],
-        es: [
-          'enero',
-          'febrero',
-          'marzo',
-          'abril',
-          'mayo',
-          'junio',
-          'julio',
-          'agosto',
-          'septiembre',
-          'octubre',
-          'noviembre',
-          'diciembre',
-        ],
-        fr: [
-          'janvier',
-          'février',
-          'mars',
-          'avril',
-          'mai',
-          'juin',
-          'juillet',
-          'août',
-          'septembre',
-          'octobre',
-          'novembre',
-          'décembre',
-        ],
-        de: [
-          'januar',
-          'februar',
-          'märz',
-          'april',
-          'mai',
-          'juni',
-          'juli',
-          'august',
-          'september',
-          'oktober',
-          'november',
-          'dezember',
-        ],
-        it: [
-          'gennaio',
-          'febbraio',
-          'marzo',
-          'aprile',
-          'maggio',
-          'giugno',
-          'luglio',
-          'agosto',
-          'settembre',
-          'ottobre',
-          'novembre',
-          'dicembre',
-        ],
-        pt: [
-          'janeiro',
-          'fevereiro',
-          'março',
-          'abril',
-          'maio',
-          'junho',
-          'julho',
-          'agosto',
-          'setembro',
-          'outubro',
-          'novembro',
-          'dezembro',
-        ],
-      };
-
-      // Try different date patterns
-      const datePatterns = [
-        /(\w+)\s+(\d{1,2})(?:,?\s*(\d{4}))?/, // "January 15, 2024" or "January 15"
-        /(\d{1,2})\s+(\w+)(?:,?\s*(\d{4}))?/, // "15 January 2024" or "15 January"
-        /(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?/, // "1/15/2024" or "15/1/2024"
-        /(\d{1,2})-(\d{1,2})(?:-(\d{2,4}))?/, // "1-15-2024" or "15-1-2024"
-      ];
-
-      for (const pattern of datePatterns) {
-        const dateMatch = text.match(pattern);
-        if (!dateMatch) continue;
-
-        if (pattern.toString().includes('\\w+')) {
-          // Text-based month
-          const monthName = dateMatch[1].toLowerCase();
-          const day = parseInt(dateMatch[2]) || parseInt(dateMatch[1]);
-          const year = dateMatch[3] ? parseInt(dateMatch[3]) : today.getFullYear();
-
-          // Check against all language month names
-          let monthIndex = -1;
-          for (const lang in monthNames) {
-            monthIndex = monthNames[lang].findIndex(m => monthName.startsWith(m.substring(0, 3)));
-            if (monthIndex !== -1) break;
-          }
-
-          if (monthIndex !== -1) {
-            // Handle year around New Year boundary
-            let finalYear = year;
-            if (!dateMatch[3]) {
-              // If month is before current month but day is after today, assume next year
-              if (monthIndex < today.getMonth() && day > today.getDate()) {
-                finalYear = today.getFullYear() + 1;
-              }
-            }
-
-            eventDate = new Date(finalYear, monthIndex, day, hours, minutes, 0, 0);
-            break;
-          }
-        } else {
-          // Numeric date format
-          const num1 = parseInt(dateMatch[1]);
-          const num2 = parseInt(dateMatch[2]);
-          const year = dateMatch[3]
-            ? dateMatch[3].length === 2
-              ? 2000 + parseInt(dateMatch[3])
-              : parseInt(dateMatch[3])
-            : today.getFullYear();
-
-          // Determine if it's MM/DD or DD/MM based on locale
-          const locale = navigator.language || 'en-US';
-          const isUSFormat = locale.startsWith('en-US');
-
-          let month, day;
-          if (isUSFormat) {
-            month = num1 - 1; // Month is 0-indexed
-            day = num2;
-          } else {
-            month = num2 - 1;
-            day = num1;
-          }
-
-          // Validate date
-          if (month >= 0 && month < 12 && day >= 1 && day <= 31) {
-            eventDate = new Date(year, month, day, hours, minutes, 0, 0);
-            break;
-          }
-        }
-      }
-
-      // If no date found, default to today or tomorrow
-      if (!eventDate) {
-        eventDate = new Date(today);
-        eventDate.setHours(hours, minutes, 0, 0);
-
-        // If time has already passed today, assume tomorrow
-        if (eventDate < today) {
-          eventDate.setDate(eventDate.getDate() + 1);
-        }
-      }
-
-      return eventDate.toISOString();
-    } catch (error) {
-      logger.warn('Error extracting time', error);
-      return null;
-    }
-  }
-
-  /**
-   * Extract meeting link from element
-   */
-  extractMeetingLink(el) {
-    const html = el.innerHTML || '';
-    const text = el.textContent || '';
-    const combined = html + ' ' + text;
-
-    // Try all known meeting platform patterns
-    const patterns = [
-      /https?:\/\/meet\.google\.com\/[a-z-]+/i,
-      /https?:\/\/([\w-]+\.)?zoom\.(us|com)\/(j|w|wc|s)\/\d+[^\s"<>]*/i, // Extended Zoom regex
-      /https?:\/\/teams\.microsoft\.com\/l\/(meetup-join|meeting)[^\s"]*/i,
-      /https?:\/\/([\w-]+\.)?webex\.com\/(meet|join)\/[^\s"]*/i,
-      /https?:\/\/(www\.)?gotomeeting\.com\/join\/\d+/i,
-      /https?:\/\/([\w-]+\.)?slack\.com\/huddle\/[^\s"]*/i,
-      /https?:\/\/discord\.(gg|com)\/[^\s"]*/i,
-      /https?:\/\/join\.skype\.com\/[^\s"]*/i,
-      /https?:\/\/bluejeans\.com\/\d+/i,
-      /https?:\/\/meet\.jit\.si\/[^\s"]*/i,
-    ];
-
-    for (const pattern of patterns) {
-      const match = combined.match(pattern);
-      if (match) {
-        logger.debug('Found meeting link via pattern:', match[0]);
-        return match[0];
-      }
-    }
-
-    // Check for anchor tags with any meeting platform domain
-    const platforms = [
-      'meet.google.com',
-      'zoom.us',
-      'zoom.com',
-      'teams.microsoft.com',
-      'webex.com',
-      'gotomeeting.com',
-      'slack.com',
-      'discord.gg',
-      'discord.com',
-      'skype.com',
-      'bluejeans.com',
-      'jit.si',
-    ];
-
-    for (const platform of platforms) {
-      const anchor = el.querySelector(`a[href*="${platform}"]`);
-      if (anchor) {
-        logger.debug('Found meeting link via anchor:', anchor.href);
-        return anchor.href;
-      }
-    }
-
-    // Also check parent and sibling elements
-    if (el.parentElement) {
-      for (const platform of platforms) {
-        const anchor = el.parentElement.querySelector(`a[href*="${platform}"]`);
-        if (anchor) {
-          logger.debug('Found meeting link in parent:', anchor.href);
-          return anchor.href;
-        }
-      }
-    }
-
-    return null;
-  }
-
-  /**
    * Parse events from API response (Enhanced with all fields)
    */
   parseApiEvents(items) {
@@ -870,12 +333,13 @@ class CalendarReader {
       try {
         if (!item.id || !item.summary) continue;
 
-        const startTime = item.start?.dateTime || item.start?.date;
+        // Timed events only: an all-day date would become midnight UTC.
+        const startTime = item.start?.dateTime;
         if (!startTime) continue;
 
         // Extract timezone information if available
         const timezone = item.start?.timeZone || null;
-        const endTime = item.end?.dateTime || item.end?.date || null;
+        const endTime = item.end?.dateTime || null;
 
         // Extract attendees with full details
         const attendees = [];
@@ -958,7 +422,8 @@ class CalendarReader {
           phoneNumbers: dialIn?.phoneNumbers || [],
           // Attachments
           attachments: item.attachments || [],
-          source: 'google-api',
+          // Read from the page, not from a connected account.
+          source: 'google-dom',
         });
       } catch (error) {
         continue;
@@ -1242,7 +707,7 @@ class CalendarReader {
       for (const selector of descriptionSelectors) {
         const descEl = dialog.querySelector(selector);
         if (descEl && descEl.textContent?.length > 10) {
-          details.description = descEl.innerHTML;
+          details.description = descEl.textContent.trim();
           break;
         }
       }
@@ -1343,8 +808,7 @@ class CalendarReader {
             timeEl.getAttribute('datetime') ||
             timeEl.getAttribute('aria-label');
           if (timeText) {
-            const startTime = this.extractTime(timeText);
-            if (startTime) details.startTime = startTime;
+            Object.assign(details, PingMeetText.parseWhen(timeText));
           }
           break;
         }
@@ -1401,34 +865,15 @@ class CalendarReader {
    * Deduplicate events
    */
   deduplicateEvents(events) {
+    // One event is found by several selectors under different ids, so identity
+    // is title plus start. Two "1:1"s at different times both survive.
     const seen = new Map();
-
     for (const event of events) {
-      const key = event.id || `${event.title}-${event.startTime}`;
-      if (!seen.has(key)) {
-        seen.set(key, event);
-      } else if (event.source === 'api') {
-        seen.set(key, event); // Prefer API data
-      }
+      const key = `${event.title}|${event.startTime}`;
+      const prior = seen.get(key);
+      if (!prior || (!prior.meetingLink && event.meetingLink)) seen.set(key, event);
     }
-
     return Array.from(seen.values());
-  }
-
-  /**
-   * Check if events have changed
-   */
-  hasChanges(newEvents) {
-    if (newEvents.length !== this.lastEvents.length) return true;
-    const oldIds = this.lastEvents
-      .map(e => e.id)
-      .sort()
-      .join(',');
-    const newIds = newEvents
-      .map(e => e.id)
-      .sort()
-      .join(',');
-    return oldIds !== newIds;
   }
 
   /**
@@ -1535,114 +980,7 @@ class CalendarReader {
     this.isInitialized = false;
 
     // Show a subtle notification to user
-    this.showReloadNotification();
-  }
-
-  /**
-   * Show a notification that page needs refresh
-   */
-  showReloadNotification() {
-    // Only show once
-    if (this.reloadNotificationShown) return;
-    this.reloadNotificationShown = true;
-
-    const notification = document.createElement('div');
-    notification.id = 'pingmeet-reload-notification';
-    notification.style.cssText = `
-      position: fixed;
-      top: 20px;
-      right: 20px;
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-      color: white;
-      padding: 16px 20px;
-      border-radius: 12px;
-      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
-      z-index: 2147483647;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      font-size: 14px;
-      max-width: 360px;
-      animation: slideIn 0.3s ease-out;
-    `;
-
-    // Add CSS animation
-    const style = document.createElement('style');
-    style.textContent = `
-      @keyframes slideIn {
-        from {
-          transform: translateX(400px);
-          opacity: 0;
-        }
-        to {
-          transform: translateX(0);
-          opacity: 1;
-        }
-      }
-      #pingmeet-reload-notification button {
-        background: rgba(255, 255, 255, 0.2);
-        border: 1px solid rgba(255, 255, 255, 0.3);
-        color: white;
-        padding: 8px 16px;
-        border-radius: 6px;
-        cursor: pointer;
-        font-size: 13px;
-        font-weight: 600;
-        transition: all 0.2s;
-        margin-top: 8px;
-        width: 100%;
-      }
-      #pingmeet-reload-notification button:hover {
-        background: rgba(255, 255, 255, 0.3);
-        transform: scale(1.02);
-      }
-    `;
-    document.head.appendChild(style);
-
-    notification.innerHTML = `
-      <div style="display: flex; align-items: start; gap: 12px;">
-        <span style="font-size: 20px; font-weight: bold; color: #f59e0b;">!</span>
-        <div style="flex: 1;">
-          <div style="font-weight: 700; margin-bottom: 6px; font-size: 15px;">PingMeet Extension Updated</div>
-          <div style="font-size: 12px; opacity: 0.95; line-height: 1.4; margin-bottom: 8px;">
-            The extension has been updated or reloaded. Please refresh this page to continue monitoring your meetings.
-          </div>
-          <button id="pingmeet-reload-btn">Refresh Page Now</button>
-        </div>
-      </div>
-    `;
-
-    // Add to body with safety check
-    if (document.body) {
-      document.body.appendChild(notification);
-    } else {
-      // If body doesn't exist yet, wait for it
-      document.addEventListener('DOMContentLoaded', () => {
-        document.body.appendChild(notification);
-      });
-    }
-
-    // Add click handler to button
-    const reloadBtn = notification.querySelector('#pingmeet-reload-btn');
-    if (reloadBtn) {
-      reloadBtn.onclick = e => {
-        e.stopPropagation();
-        window.location.reload();
-      };
-    }
-
-    // Auto-reload after 30 seconds with countdown
-    let countdown = 30;
-    const countdownInterval = setInterval(() => {
-      countdown--;
-      if (reloadBtn && countdown > 0) {
-        reloadBtn.textContent = `Refresh Page Now (${countdown}s)`;
-      }
-    }, 1000);
-
-    setTimeout(() => {
-      clearInterval(countdownInterval);
-      logger.debug('Auto-reloading page after context invalidation...');
-      window.location.reload();
-    }, 30000);
+    PingMeetReloadNotice();
   }
 }
 

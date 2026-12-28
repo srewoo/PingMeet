@@ -6,6 +6,8 @@
 import { StorageManager } from '../utils/storage.js';
 import { logger } from '../utils/logger.js';
 import { MESSAGE_TYPES, NOTIFICATION_PREFIX, BADGE_COLORS } from '../utils/constants.js';
+import { isSameMeeting } from '../utils/meeting-url.js';
+import { MeetingJoiner } from './meeting-joiner.js';
 
 /** How many times to retry an offscreen creation that a close() interrupted. */
 const OFFSCREEN_CREATE_RETRIES = 2;
@@ -20,15 +22,10 @@ export class NotificationManager {
 
     logger.debug(`Triggering attention for "${event.title}"`);
 
-    // DND / focus mode: active if either a manual "Quiet for X" timer is set
-    // or NOW falls inside one of the user's recurring DND windows.
-    const manualDnd = !!(settings.dndUntil && Date.now() < settings.dndUntil);
-    const scheduledDnd = this.isInScheduledDnd(settings);
-    const dndActive = manualDnd || scheduledDnd;
-    if (dndActive) {
-      logger.debug(
-        `DND active (manual=${manualDnd}, scheduled=${scheduledDnd}) — suppressing loud surfaces`
-      );
+    // Re-alerts we can't be sure about stay a plain notification.
+    if (event._quiet) {
+      await this.showOSNotification(event);
+      return;
     }
 
     // Auto-snooze: if the user already has a tab open for this meeting's
@@ -39,44 +36,32 @@ export class NotificationManager {
       logger.debug(`Meeting tab already open for "${event.title}" — auto-snoozing loud surfaces`);
     }
 
-    // Working-hours respect: when enabled, suppress loud surfaces outside the
-    // user's configured hours. Still rings for events the user has explicitly
-    // accepted with a meeting invite (i.e., not declined/no response), since
-    // those are deliberate.
-    const outsideWorkHours = this.isOutsideWorkingHours(settings);
-    if (outsideWorkHours) {
-      logger.debug('Outside working hours — suppressing loud surfaces');
-    }
-
-    // VIP events override DND/working-hours suppression — these are flagged
-    // by the user as important enough to interrupt for. Auto-snooze (already
-    // in the meeting) still applies because firing a popup over the meeting
-    // tab is never useful.
-    const isVip = !!event._vip;
-    const suppressLoud = inMeeting || (!isVip && (dndActive || outsideWorkHours));
+    // Quiet time (manual, scheduled, or outside working hours) silences every
+    // loud surface unless the organizer is a VIP. Someone already in the
+    // meeting needs no popup over it either.
+    const suppressLoud = inMeeting || (!event._vip && this.isQuiet(settings));
 
     // Idle / lock awareness. A passive OS notification is nearly useless when
     // the screen is locked or the user has walked away — those are exactly the
     // moments a meeting gets missed. Conversely, when the user is actively at
     // the keyboard a quieter nudge is enough.
+    //
+    // It never overrides quiet time: being idle is exactly what presenting or
+    // sleeping looks like, and the user asked for silence.
     const presence = await this.getPresence(settings);
-    const escalate = settings.escalateWhenIdle !== false && presence.shouldEscalate && !inMeeting;
-    if (escalate) {
-      logger.debug(`Presence is "${presence.state}" — escalating reminder for "${event.title}"`);
-    }
+    const escalate =
+      settings.escalateWhenIdle !== false && presence.shouldEscalate && !suppressLoud;
 
     // 1. OS Notification (always — silent visual, respects OS DND if user has it)
     await this.showOSNotification(event, { escalate, presence });
 
+    if (suppressLoud) return;
+
     // 2. Popup Window (brings Chrome forward!)
-    //    Escalation forces the popup even under DND: if the machine is locked
-    //    the popup is what will be waiting on screen when the user returns.
-    if (settings.showPopup !== false && (!suppressLoud || escalate)) {
-      await this.showReminderWindow(event);
-    }
+    if (settings.showPopup !== false) await this.showReminderWindow(event);
 
     // 3. Sound
-    if (settings.playSound !== false && (!suppressLoud || escalate)) {
+    if (settings.playSound !== false) {
       await this.playSound();
       // A single chime is easy to miss from another room. Repeat once for an
       // escalated alert, but only once — this is a reminder, not an alarm clock.
@@ -89,23 +74,31 @@ export class NotificationManager {
     // 4. Voice Reminder — the one surface that works when you're not looking at
     //    the screen at all, so it's worth enabling on escalation even if the
     //    user left it off for normal reminders.
-    if ((settings.voiceReminder || escalate) && (!suppressLoud || escalate)) {
+    if (settings.voiceReminder || escalate) {
       await this.speakReminder(event, settings);
     }
 
-    // 5. Flash Badge
-    await this.flashBadge(settings.reminderMinutes || 2);
-
-    // 6. Auto-open meeting (optional)
+    // 5. Auto-open meeting (optional)
     if (settings.autoOpen && event.meetingLink) {
-      setTimeout(async () => {
-        try {
-          await chrome.tabs.create({ url: event.meetingLink, active: true });
-        } catch (error) {
-          logger.error('Auto-open error', error);
-        }
-      }, 500); // Small delay to ensure other mechanisms show first
+      await MeetingJoiner.join(event).catch(error => logger.error('Auto-open failed', error));
     }
+
+    // 6. Flash Badge
+    await this.flashBadge(this.minutesUntil(event));
+  }
+
+  /** Whole minutes until the start; negative once it has begun. */
+  static minutesUntil(event) {
+    return Math.round((new Date(event.startTime).getTime() - Date.now()) / 60000);
+  }
+
+  /** Has the user asked not to be disturbed right now, by any of the three routes? */
+  static isQuiet(settings) {
+    return (
+      Date.now() < (settings?.dndUntil || 0) ||
+      this.isInScheduledDnd(settings) ||
+      this.isOutsideWorkingHours(settings)
+    );
   }
 
   /**
@@ -152,46 +145,36 @@ export class NotificationManager {
    */
   static async showOSNotification(event, opts = {}) {
     const notificationId = `${NOTIFICATION_PREFIX}${event.id}`;
-    const settings = await StorageManager.getSettings();
+    const minutes = this.minutesUntil(event);
 
     // A re-alert is a different message from a reminder: the meeting is already
     // running and the user is not in it. Saying "starting in 2 minutes" then
     // would be plainly wrong.
     let title;
     if (event._isRealert) {
-      const startedMinsAgo = Math.max(
-        0,
-        Math.round((Date.now() - new Date(event.startTime).getTime()) / 60000)
-      );
       title =
-        startedMinsAgo <= 0
-          ? '🔴 Meeting started — you have not joined'
-          : `🔴 Started ${startedMinsAgo}m ago — you have not joined`;
+        minutes >= 0
+          ? 'Meeting started and you have not joined'
+          : `Meeting started ${-minutes}m ago and you have not joined`;
+    } else if (minutes < 0) {
+      title = `Meeting started ${-minutes}m ago`;
+    } else if (minutes === 0) {
+      title = 'Meeting starting now';
+    } else if (minutes < 60) {
+      title = `Meeting starting in ${minutes} minute${minutes === 1 ? '' : 's'}`;
     } else {
-      // Derive from the ACTUAL scheduled offset for this event where available,
-      // rather than the global setting — contextual lead time means they differ.
-      const minutesUntil = Math.max(
-        0,
-        Math.round((new Date(event.startTime).getTime() - Date.now()) / 60000)
-      );
-      const reminderMinutes = minutesUntil || settings.reminderMinutes || 2;
-      title = '⏰ Meeting starting ';
-      if (reminderMinutes === 1) {
-        title += 'in 1 minute!';
-      } else if (reminderMinutes < 60) {
-        title += `in ${reminderMinutes} minutes!`;
-      } else {
-        const hours = Math.floor(reminderMinutes / 60);
-        const mins = reminderMinutes % 60;
-        title += mins > 0 ? `in ${hours}h ${mins}m!` : `in ${hours} hour${hours > 1 ? 's' : ''}!`;
-      }
+      const mins = minutes % 60;
+      title = `Meeting starting in ${Math.floor(minutes / 60)}h${mins ? ` ${mins}m` : ''}`;
     }
 
     // When the screen is locked or the user is away, note it in the body so the
     // notification they eventually see explains why it was so insistent.
     const messageParts = [event.title || 'Untitled Meeting'];
     if (opts.escalate && opts.presence?.state === 'locked') {
-      messageParts.push('(alerted loudly — your screen was locked)');
+      messageParts.push('(alerted loudly because your screen was locked)');
+    }
+    if (event._quiet) {
+      messageParts.push('Already in the desktop app? You can ignore this.');
     }
 
     const notificationOptions = {
@@ -205,7 +188,7 @@ export class NotificationManager {
 
     // Add "Join Now" button if meeting link exists
     if (event.meetingLink) {
-      notificationOptions.buttons = [{ title: '🚀 Join Now' }];
+      notificationOptions.buttons = [{ title: 'Join now' }];
     }
 
     await chrome.notifications.create(notificationId, notificationOptions);
@@ -229,12 +212,12 @@ export class NotificationManager {
       meetingLink: event.meetingLink,
       htmlLink: event.htmlLink,
       source: event.source,
-      organizer: event.organizer
-        ? {
-            name: event.organizer.name,
-            email: event.organizer.email,
-          }
-        : null,
+      organizer:
+        typeof event.organizer === 'string'
+          ? { name: event.organizerName || event.organizer, email: event.organizer }
+          : event.organizer
+            ? { name: event.organizer.name, email: event.organizer.email }
+            : null,
       attendees: (event.attendees || []).map(a => ({
         name: a.name,
         email: a.email,
@@ -242,6 +225,11 @@ export class NotificationManager {
         self: a.self,
       })),
       dialIn: event.dialIn,
+      phoneNumbers: event.phoneNumbers,
+      conferenceId: event.conferenceId,
+      passcode: event.passcode,
+      pin: event.pin,
+      calendarId: event.calendarId,
     };
   }
 
@@ -262,7 +250,7 @@ export class NotificationManager {
         url: chrome.runtime.getURL(`src/reminder/reminder.html?event=${eventData}`),
         type: 'popup',
         width: 480,
-        height: 620,
+        height: 660,
         focused: true,
         top: windowConfig.top,
         left: windowConfig.left,
@@ -469,13 +457,15 @@ export class NotificationManager {
 
     try {
       for (let i = 0; i < colors.length; i++) {
-        await chrome.action.setBadgeText({ text: '⏰' });
+        await chrome.action.setBadgeText({ text: '!' });
         await chrome.action.setBadgeBackgroundColor({ color: colors[i] });
         await this.sleep(300);
       }
 
       // Keep the urgent badge with actual reminder time
-      await chrome.action.setBadgeText({ text: `${reminderMinutes}m` });
+      await chrome.action.setBadgeText({
+        text: reminderMinutes > 0 ? `${reminderMinutes}m` : 'now',
+      });
       await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.URGENT });
 
       logger.debug('Badge flashed');
@@ -491,11 +481,14 @@ export class NotificationManager {
    */
   static async speakReminder(event, _settings) {
     try {
-      // Calculate minutes until meeting
-      const minutesUntil = Math.round((new Date(event.startTime) - new Date()) / 60000);
-
-      // Create speech text
-      const speechText = `Meeting reminder: ${event.title} starts in ${minutesUntil} minute${minutesUntil !== 1 ? 's' : ''}.`;
+      const minutes = this.minutesUntil(event);
+      const when =
+        minutes > 0
+          ? `starts in ${minutes} minute${minutes === 1 ? '' : 's'}`
+          : minutes === 0
+            ? 'is starting now'
+            : 'has already started';
+      const speechText = `Meeting reminder: ${event.title} ${when}.`;
 
       await this.sendToOffscreen({
         type: MESSAGE_TYPES.SPEAK_REMINDER,
@@ -516,16 +509,6 @@ export class NotificationManager {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 
-  /**
-   * Detect whether the user already has a tab open for this meeting's join URL.
-   * If they do, skip loud surfaces — they're either already in the meeting or
-   * about to join. Falls back to provider-domain match when the exact URL
-   * doesn't show up (Meet/Zoom/Teams sometimes redirect on entry).
-   */
-  /**
-   * Check whether NOW falls outside the user's configured working hours.
-   * Returns false if the feature is off (default).
-   */
   /**
    * Is NOW inside any of the user's recurring DND windows?
    * Each window: { days: [0..6], start: "HH:MM", end: "HH:MM" }.
@@ -565,6 +548,7 @@ export class NotificationManager {
     return false;
   }
 
+  /** False when the feature is off, which is the default. */
   static isOutsideWorkingHours(settings) {
     if (!settings?.respectWorkingHours) return false;
     const now = new Date();
@@ -578,32 +562,12 @@ export class NotificationManager {
     return false;
   }
 
+  /** Is a tab already on this meeting? Survives the provider's own redirects. */
   static async isMeetingTabOpen(event) {
     if (!event?.meetingLink) return false;
     try {
-      const link = String(event.meetingLink);
       const tabs = await chrome.tabs.query({});
-      const lower = link.toLowerCase();
-
-      // Exact match (post-normalize) wins.
-      if (tabs.some(t => t.url && t.url.toLowerCase().startsWith(lower))) {
-        return true;
-      }
-
-      // Fallback: provider host match. Pull a meeting code segment from the URL
-      // to avoid matching unrelated zoom.us / meet.google.com tabs.
-      const m = lower.match(/^https?:\/\/([^/]+)\/(.+)$/);
-      if (!m) return false;
-      const host = m[1];
-      const path = m[2].split(/[?#]/)[0]; // strip query/fragment
-      // Use first non-empty path segment as a meeting key
-      const key = path.split('/').filter(Boolean)[0] || '';
-      if (key.length < 3) return false;
-      return tabs.some(t => {
-        if (!t.url) return false;
-        const u = t.url.toLowerCase();
-        return u.includes(host) && u.includes(key);
-      });
+      return tabs.some(t => t.url && isSameMeeting(t.url, event.meetingLink));
     } catch (error) {
       logger.warn('isMeetingTabOpen failed', error?.message);
       return false;

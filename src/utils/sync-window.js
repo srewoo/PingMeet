@@ -128,6 +128,11 @@ export async function resetAllSyncState() {
   logger.debug('Cleared all Google incremental-sync state');
 }
 
+/** Forget the tokens but keep cached events, so a failed refetch has a fallback. */
+export async function forceFullSync() {
+  await chrome.storage.local.remove(SYNC_STATE_KEY);
+}
+
 // ==================== Event cache ====================
 
 /**

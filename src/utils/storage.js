@@ -17,7 +17,7 @@ export class StorageManager {
     try {
       if (this.useSyncStorage) {
         const result = await chrome.storage.sync.get(STORAGE_KEYS.SETTINGS);
-        return result[STORAGE_KEYS.SETTINGS] || DEFAULT_SETTINGS;
+        return { ...DEFAULT_SETTINGS, ...result[STORAGE_KEYS.SETTINGS] };
       }
     } catch (error) {
       logger.warn('Sync storage unavailable, falling back to local storage', error);
@@ -26,7 +26,7 @@ export class StorageManager {
 
     // Fallback to local storage
     const result = await chrome.storage.local.get(STORAGE_KEYS.SETTINGS);
-    return result[STORAGE_KEYS.SETTINGS] || DEFAULT_SETTINGS;
+    return { ...DEFAULT_SETTINGS, ...result[STORAGE_KEYS.SETTINGS] };
   }
 
   /**
